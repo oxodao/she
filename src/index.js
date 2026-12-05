@@ -291,6 +291,23 @@ const runtime = new Runtime();
 const lineOf = (file) => callerLine(file)?.line ?? null;
 const sandboxModules = [];
 const store = new StateStore();
+const HaClient = require('./lib/ha-client');
+
+// Startup only: secrets validates the reference; HaClient validates the URL.
+// Keep the token out of config, and reject plain fields (public in the secrets API).
+let haClient = null;
+if (config.homeAssistant !== undefined) {
+    const { url, tokenSecret } = config.homeAssistant ?? {};
+    const token = secrets.get(tokenSecret);
+    const secretField = secrets.list().some((group) => group.fields.some((field) => `${group.name}/${field.name}` === tokenSecret && field.secret));
+
+    if (typeof token === 'string' && token && secretField) {
+        haClient = new HaClient({ store, url, token, log }).start();
+    } else {
+        log.warn('Home Assistant: invalid configuration or unavailable token secret');
+    }
+}
+const haUnavailableStatus = config.homeAssistant === undefined ? 'disabled' : 'stale';
 if (typeof config.port !== 'undefined') require('./web/broker-api').setStore(store);
 // Additional brokers: name → SecondaryBroker; filled below once the primary is set up.
 // Their topics live under `mqtt@<name>::`, so everything that reads `mqtt::` keeps seeing the primary only.
@@ -802,6 +819,7 @@ const statsSnapshot = () => {
         heapLimit: _heapLimit,
         cpus: _cpus,
         mqttConnected: !!config.url && connected,
+        homeAssistant: haClient?.status() ?? haUnavailableStatus,
         heartbeatThreshold: _heartbeatThreshold,
         resources: _processStats.activeResources(),
         statsTopic: _statsSeconds > 0 && config.url ? STATS_TOPIC : null,
@@ -2823,6 +2841,7 @@ async function gracefulShutdown(signal) {
     // First thing, synchronously: the async cleanup below may outlive systemd's
     // TimeoutStopSec, and a SIGKILL after that must not look like a crash.
     _clearSentinel();
+    haClient?.stop();
     log.info(`got ${signal}. exiting.`);
     // the discovery configs stay retained: Home Assistant shows the entities unavailable meanwhile
     homeAggregates.reset();

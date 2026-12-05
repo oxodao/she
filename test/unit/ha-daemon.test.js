@@ -1,0 +1,417 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const net = require('net');
+const { spawn } = require('child_process');
+const { once } = require('events');
+const { WebSocket, WebSocketServer } = require('ws');
+const secrets = require('../../src/lib/secrets');
+
+const ROOT = path.resolve(__dirname, '../..');
+const TOKEN = 'private-daemon-home-assistant-token';
+const REMOTE_ERROR = 'untrusted-remote-error-do-not-log';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const send = (socket, message) => socket.send(JSON.stringify(message));
+
+async function until(predicate) {
+    const deadline = Date.now() + 10000;
+    while (!(await predicate())) {
+        if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for daemon lifecycle');
+        }
+        await sleep(10);
+    }
+}
+
+describe('daemon-owned Home Assistant lifecycle', () => {
+    let dir, dataDir, configFile, reportFile, child, childClosed, output, port, server, url, connections, requests, onRequest, observers;
+
+    beforeEach(async () => {
+        dir = fs.mkdtempSync('/tmp/opencode/she-ha-daemon-');
+        dataDir = path.join(dir, 'data');
+        configFile = path.join(dataDir, 'config', 'config.json');
+        reportFile = path.join(dir, 'shutdown.json');
+        fs.mkdirSync(path.dirname(configFile), { recursive: true });
+        fs.mkdirSync(path.join(dataDir, 'scripts'));
+        fs.writeFileSync(
+            path.join(dataDir, 'scripts', 'probe.js'),
+            `
+            she.api.get('/probe', () => ({
+                running: true,
+                hasHa: Object.hasOwn(she, 'ha'),
+                config: she.config
+            }));
+        `,
+        );
+        secrets.init({ file: path.join(dataDir, 'config', 'secrets.enc'), keyFile: path.join(dataDir, 'config', 'secrets.key'), env: {} });
+        secrets.load();
+        secrets.set('homeassistant', 'token', TOKEN);
+        // Test-only observers delegate to the real methods. No production test hooks, exposed
+        // state endpoints, or mock HA transport: this checks the actual shared daemon store and
+        // verifies stop() was called, rather than accepting process.exit() as timer cleanup.
+        fs.writeFileSync(
+            path.join(dir, 'observe.cjs'),
+            `
+            const fs = require('fs');
+            const api = require(${JSON.stringify(path.join(ROOT, 'src/web/mqtt-api'))});
+            let sharedStore;
+            const init = api.init;
+            api.init = function(store, ...args) {
+                sharedStore = store;
+                return init.call(this, store, ...args);
+            };
+            const HaClient = require(${JSON.stringify(path.join(ROOT, 'src/lib/ha-client'))});
+            const stop = HaClient.prototype.stop;
+            HaClient.prototype.stop = function() {
+                stop.call(this);
+                fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({
+                    shared: this._store === sharedStore,
+                    timersCleared: [this._retryTimer, this._deadlineTimer, this._heartbeatTimer].every(timer => timer === null),
+                    stopped: this._stopped,
+                    keys: this._store.keys('ha::'),
+                    record: this._store.getObject('ha::light.desk')
+                }));
+            };
+        `,
+        );
+        child = null;
+        output = '';
+        observers = [];
+        connections = [];
+        requests = [];
+        server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+        await once(server, 'listening');
+        url = `http://127.0.0.1:${server.address().port}`;
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_ok' });
+            }
+            if (message.type === 'subscribe_entities') {
+                send(socket, { id: 1, type: 'result', success: true });
+                // Compact fixture: a=added entities, s=state, a=attributes, c=context,
+                // lc=last_changed in epoch seconds (also last_updated when lu is absent).
+                send(socket, { id: 1, type: 'event', event: { a: { 'light.desk': { s: 'on', a: { brightness: 100 }, c: 'ctx', lc: 1700000000 } } } });
+            }
+            if (message.type === 'ping') {
+                send(socket, { id: message.id, type: 'pong' });
+            }
+        };
+        server.on('connection', (socket) => {
+            connections.push(socket);
+            send(socket, { type: 'auth_required' });
+            socket.on('message', (data) => {
+                const message = JSON.parse(data.toString());
+                requests.push(message);
+                onRequest(socket, message);
+            });
+        });
+    });
+
+    afterEach(async () => {
+        for (const observer of observers) {
+            observer.terminate();
+        }
+        if (child && child.exitCode === null && child.signalCode === null) {
+            await stop();
+        }
+        for (const socket of connections) {
+            socket.terminate();
+        }
+        await new Promise((resolve) => server.close(resolve));
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    async function start(homeAssistant = { url, tokenSecret: 'homeassistant/token' }) {
+        const definition = { port: 0, verbosity: 'debug', disableWatch: true, statsInterval: 0 };
+        if (homeAssistant !== 'absent') {
+            definition.homeAssistant = homeAssistant;
+        }
+        fs.writeFileSync(configFile, JSON.stringify(definition));
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SHE_')));
+        child = spawn(process.execPath, ['--require', path.join(dir, 'observe.cjs'), path.join(ROOT, 'src/index.js'), '--data-dir', dataDir], { cwd: ROOT, env });
+        childClosed = once(child, 'close');
+        child.stdout.on('data', (data) => {
+            output += data.toString();
+        });
+        child.stderr.on('data', (data) => {
+            output += data.toString();
+        });
+        await until(() => {
+            if (child.exitCode !== null || child.signalCode !== null) {
+                throw new Error('Daemon exited before starting HTTP');
+            }
+            const match = output.match(/http server listening on :(\d+)/);
+            port = match ? Number(match[1]) : null;
+
+            return port !== null;
+        });
+        await until(async () => (await request('GET', '/api/probe/probe')).status === 200);
+    }
+
+    async function stop(signal = 'SIGTERM') {
+        child.kill(signal);
+        const timeout = setTimeout(() => child.kill('SIGKILL'), 5000);
+        try {
+            const [code, exitSignal] = await childClosed;
+            expect({ code, exitSignal }).toEqual({ code: 0, exitSignal: null });
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    function request(method, route, body) {
+        return new Promise((resolve, reject) => {
+            const payload = body === undefined ? undefined : JSON.stringify(body);
+            const req = http.request(
+                {
+                    host: '127.0.0.1',
+                    port,
+                    path: route,
+                    method,
+                    agent: false,
+                    headers: payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {},
+                },
+                (res) => {
+                    let text = '';
+                    res.on('data', (chunk) => {
+                        text += chunk;
+                    });
+                    res.on('end', () => {
+                        let parsed;
+                        try {
+                            parsed = JSON.parse(text);
+                        } catch {
+                            parsed = text;
+                        }
+                        resolve({ status: res.statusCode, body: parsed });
+                    });
+                },
+            );
+            req.on('error', reject);
+            req.setTimeout(3000, () => req.destroy(new Error('Daemon HTTP timeout')));
+            req.end(payload);
+        });
+    }
+
+    async function status(expected) {
+        let body;
+        await until(async () => {
+            ({ body } = await request('GET', '/she/status'));
+
+            return body.homeAssistant === expected;
+        });
+
+        return body;
+    }
+
+    function assertPrivate(value) {
+        const text = JSON.stringify(value);
+        expect(text).not.toContain(TOKEN);
+        expect(text).not.toContain(REMOTE_ERROR);
+        expect(text).not.toContain('_socket');
+        expect(text).not.toContain('_token');
+    }
+
+    function filesUnder(directory) {
+        return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+            const file = path.join(directory, entry.name);
+
+            return entry.isDirectory() ? filesUnder(file) : [file];
+        });
+    }
+
+    it('is disabled without configuration; scripts and HTTP start without any HA connection or script API', async () => {
+        await start('absent');
+        const stats = await status('disabled');
+        expect(stats.topics).toBe(0);
+        expect(connections).toHaveLength(0);
+        const probe = (await request('GET', '/api/probe/probe')).body;
+        expect(probe).toMatchObject({ running: true, hasHa: false });
+        expect(probe.config).not.toHaveProperty('homeAssistant');
+        assertPrivate(probe);
+        expect(output).not.toContain('Home Assistant:');
+    });
+
+    it('treats an empty HA config block like an absent integration', async () => {
+        await start({});
+        await status('disabled');
+        expect(connections).toHaveLength(0);
+        expect(output).not.toContain('Home Assistant:');
+    });
+
+    it('keeps HA state solely in the shared store, never in MQTT exports, config, secrets status, scripts or persisted data', async () => {
+        await start();
+        const stats = await status('ready');
+        expect(stats.topics).toBe(0);
+        expect((await request('GET', '/she/mqtt/state')).body).toEqual([]);
+        const config = (await request('GET', '/she/config')).body;
+        expect(config.homeAssistant).toEqual({ url, tokenSecret: 'homeassistant/token' });
+        const secretStatus = (await request('GET', '/she/secrets')).body;
+        expect(secretStatus.groups[0].fields[0]).toMatchObject({ name: 'token', secret: true });
+        expect(secretStatus.groups[0].fields[0]).not.toHaveProperty('value');
+        assertPrivate([stats, config, secretStatus, (await request('GET', '/api/probe/probe')).body, output]);
+        const observer = new WebSocket(`ws://127.0.0.1:${port}/she/ws`);
+        observers.push(observer);
+        const frames = [];
+        observer.on('message', (data) => frames.push(JSON.parse(data.toString())));
+        await once(observer, 'open');
+        // c=changed entities; "+" merges attributes and lu advances last_updated only.
+        send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '+': { a: { brightness: 200 }, lu: 1700000005 } } } } });
+        await sleep(60);
+        expect(frames.some((frame) => frame.type === 'mqtt')).toBe(false);
+        assertPrivate(frames);
+        observer.close();
+        await once(observer, 'close');
+        await stop();
+        const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+        expect(report).toMatchObject({
+            shared: true,
+            timersCleared: true,
+            stopped: true,
+            record: { val: { entity_id: 'light.desk', attributes: { brightness: 200 } }, ts: 1700000005000, lc: 1700000000000 },
+        });
+        for (const file of filesUnder(dataDir)) {
+            const text = fs.readFileSync(file, 'utf8');
+            expect(text).not.toContain('ha::light.desk');
+            expect(text).not.toContain('"entity_id":"light.desk"');
+            expect(text).not.toContain(TOKEN);
+        }
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_entities')).toEqual([{ id: 1, type: 'subscribe_entities' }]);
+    });
+
+    it.each(['SIGINT', 'SIGTERM'])('%s invokes client cleanup, closes the socket and does not reconnect', async (signal) => {
+        await start();
+        await status('ready');
+        await stop(signal);
+        expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true, shared: true });
+        await until(() => server.clients.size === 0);
+        await sleep(1100);
+        expect(connections).toHaveLength(1);
+    });
+
+    it('does not await an unresponsive HA authentication before starting scripts/HTTP, and stops its pending deadline', async () => {
+        onRequest = () => {};
+        await start();
+        await status('loading');
+        expect((await request('GET', '/api/probe/probe')).body.running).toBe(true);
+        await stop();
+        expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true });
+        await until(() => server.clients.size === 0);
+    });
+
+    it('an unavailable HA server does not block the daemon; stopping cancels the queued retry', async () => {
+        const unavailable = net.createServer();
+        await new Promise((resolve) => unavailable.listen(0, '127.0.0.1', resolve));
+        const unavailableUrl = `http://127.0.0.1:${unavailable.address().port}`;
+        await new Promise((resolve) => unavailable.close(resolve));
+        await start({ url: unavailableUrl, tokenSecret: 'homeassistant/token' });
+        await status('stale');
+        expect((await request('GET', '/api/probe/probe')).body.running).toBe(true);
+        expect(output).toContain('Home Assistant: connection failed');
+        await stop();
+        expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true });
+        assertPrivate(output);
+    });
+
+    it('authentication rejection is nonfatal, safe to log, and its retry is cancelled on shutdown', async () => {
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_invalid', message: `${TOKEN} ${REMOTE_ERROR}` });
+            }
+        };
+        await start();
+        await status('stale');
+        expect(output).toContain('Home Assistant: authentication rejected');
+        assertPrivate(output);
+        const count = connections.length;
+        await stop();
+        expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true });
+        await sleep(1100);
+        expect(connections).toHaveLength(count);
+    });
+
+    it.each(['missing', 'locked', 'malformed'])('starts normally with %s secrets and emits only safe diagnostics', async (failure) => {
+        if (failure === 'missing') {
+            secrets.remove('homeassistant', 'token');
+        } else if (failure === 'locked') {
+            fs.unlinkSync(path.join(dataDir, 'config', 'secrets.key'));
+        } else {
+            fs.writeFileSync(path.join(dataDir, 'config', 'secrets.enc'), TOKEN + ' malformed encrypted file');
+        }
+        await start();
+        await status('stale');
+        expect(connections).toHaveLength(0);
+        expect(output).toContain('Home Assistant: invalid configuration or unavailable token secret');
+        assertPrivate([output, (await request('GET', '/she/secrets')).body, (await request('GET', '/she/config')).body]);
+    });
+
+    it('refuses a plain field as an HA token without opening a connection', async () => {
+        secrets.remove('homeassistant', 'token');
+        secrets.set('homeassistant', 'token', TOKEN, { secret: false });
+        await start();
+        await status('stale');
+        expect(connections).toHaveLength(0);
+        expect(output).toContain('Home Assistant: invalid configuration or unavailable token secret');
+        expect(output).not.toContain(TOKEN);
+    });
+
+    it.each(['homeassistant', 'homeassistant/token/extra', 'bad name/token', ''])('rejects invalid token references without opening a connection (%s)', async (tokenSecret) => {
+        await start({ url, tokenSecret });
+        await status('stale');
+        expect(connections).toHaveLength(0);
+        expect(output).toContain('Home Assistant: invalid configuration or unavailable token secret');
+        assertPrivate(output);
+    });
+
+    it.each([
+        null,
+        false,
+        [],
+        TOKEN,
+        { url: 'http://ha' },
+        { url: 12, tokenSecret: 'homeassistant/token' },
+        { url: 'http://user:credential@localhost', tokenSecret: 'homeassistant/token' },
+    ])('invalid configuration never prevents daemon startup or leaks through the config diagnostic (%j)', async (definition) => {
+        await start(definition);
+        await status('stale');
+        expect(connections).toHaveLength(0);
+        expect(output).toContain('Home Assistant: invalid configuration');
+        assertPrivate(output);
+        expect(output).not.toContain('credential');
+    });
+
+    it('configuration edits require restart and do not replace the live daemon connection', async () => {
+        await start();
+        await status('ready');
+        const update = await request('PATCH', '/she/config', { path: 'homeAssistant', value: { url: 'http://127.0.0.1:1', tokenSecret: 'homeassistant/token' } });
+        expect(update.body).toMatchObject({ ok: true, restartRequired: true });
+        await sleep(50);
+        await status('ready');
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_entities')).toHaveLength(1);
+    });
+
+    it('reports stale until the reconnect snapshot arrives, then reconciles removed entities in the shared store', async () => {
+        await start();
+        await status('ready');
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_ok' });
+            }
+            if (message.type === 'subscribe_entities') {
+                send(socket, { id: 1, type: 'result', success: true });
+            }
+        };
+        connections[0].terminate();
+        await status('stale');
+        await until(() => connections.length === 2 && requests.filter((message) => message.type === 'subscribe_entities').length === 2);
+        await status('stale');
+        send(connections[1], { id: 1, type: 'event', event: { a: {} } });
+        await status('ready');
+        await stop();
+        expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ shared: true, keys: [], timersCleared: true });
+    });
+});
