@@ -41,6 +41,10 @@ describe('daemon-owned Home Assistant lifecycle', () => {
             she.api.get('/probe', () => ({
                 running: true,
                 hasHa: Object.hasOwn(she, 'ha'),
+                haKeys: Object.keys(she.ha).sort(),
+                haStatus: she.ha.status(),
+                unknown: she.ha.getState('sensor.unknown') === undefined,
+                events: she.global.haEvents || {},
                 config: she.config
             }));
         `,
@@ -123,8 +127,8 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    async function start(homeAssistant = { url, tokenSecret: 'homeassistant/token' }) {
-        const definition = { port: 0, verbosity: 'debug', disableWatch: true, statsInterval: 0 };
+    async function start(homeAssistant = { url, tokenSecret: 'homeassistant/token' }, { watch = false } = {}) {
+        const definition = { port: 0, verbosity: 'debug', disableWatch: !watch, statsInterval: 0, gitAutoCommit: false };
         if (homeAssistant !== 'absent') {
             definition.homeAssistant = homeAssistant;
         }
@@ -222,14 +226,65 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         });
     }
 
-    it('is disabled without configuration; scripts and HTTP start without any HA connection or script API', async () => {
+    function watcherSource(name, generation = 0, mutate = false) {
+        return `
+            she.global.haEvents = she.global.haEvents || {};
+            const events = she.global.haEvents[${JSON.stringify(name)}] = she.global.haEvents[${JSON.stringify(name)}] || [];
+            const handle = she.ha.sub('light.desk', (current, previous) => {
+                if (${mutate}) {
+                    if (current) {
+                        current.attributes.nested.list.push('current mutation');
+                    }
+                    if (previous) {
+                        previous.attributes.nested.list.push('previous mutation');
+                    }
+                }
+                events.push({
+                    generation: ${generation},
+                    current: current === undefined ? null : current,
+                    previous: previous === undefined ? null : previous,
+                    other: she.ha.getState('sensor.other') || null,
+                    removed: she.ha.getState('sensor.gone') || null,
+                    status: she.ha.status()
+                });
+            });
+            she.api.get('/generation', () => ({ generation: ${generation} }));
+            she.api.get('/read', (req) => she.ha.getState(req.query.entity || 'light.desk') || null);
+            she.api.post('/cancel', () => { handle.cancel(); handle.cancel(); return { ok: true }; });
+            she.api.post('/mutate-read', () => {
+                const read = she.ha.getState('light.desk');
+                read.attributes.nested.list.push('read mutation');
+                read.context.id = 'read mutation';
+                return { ok: true };
+            });
+        `;
+    }
+
+    function writeWatcher(name, generation = 0, mutate = false) {
+        fs.writeFileSync(path.join(dataDir, 'scripts', name + '.js'), watcherSource(name, generation, mutate));
+    }
+
+    async function waitGeneration(name, generation) {
+        await until(async () => (await request('GET', `/api/${name}/generation`)).body.generation === generation);
+    }
+
+    async function events() {
+        return (await request('GET', '/api/probe/probe')).body.events;
+    }
+
+    it('is disabled without configuration; scripts receive an inactive read-only API without any HA connection', async () => {
+        writeWatcher('first');
         await start('absent');
         const stats = await status('disabled');
         expect(stats.topics).toBe(0);
         expect(connections).toHaveLength(0);
         const probe = (await request('GET', '/api/probe/probe')).body;
-        expect(probe).toMatchObject({ running: true, hasHa: false });
+        expect(probe).toMatchObject({ running: true, hasHa: true, haKeys: ['getState', 'status', 'sub'], haStatus: 'disabled', unknown: true });
         expect(probe.config).not.toHaveProperty('homeAssistant');
+        await waitGeneration('first', 0);
+        expect((await request('GET', '/api/first/read')).body).toBeNull();
+        expect((await request('POST', '/api/first/cancel')).body).toEqual({ ok: true });
+        expect(await events()).toEqual({ first: [] });
         assertPrivate(probe);
         expect(output).not.toContain('Home Assistant:');
     });
@@ -241,7 +296,7 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         expect(output).not.toContain('Home Assistant:');
     });
 
-    it('keeps HA state solely in the shared store, never in MQTT exports, config, secrets status, scripts or persisted data', async () => {
+    it('keeps HA state in the shared store, without leaking it to MQTT/persistence or credentials to public APIs', async () => {
         await start();
         const stats = await status('ready');
         expect(stats.topics).toBe(0);
@@ -296,7 +351,7 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         onRequest = () => {};
         await start();
         await status('loading');
-        expect((await request('GET', '/api/probe/probe')).body.running).toBe(true);
+        expect((await request('GET', '/api/probe/probe')).body).toMatchObject({ running: true, haStatus: 'loading', unknown: true });
         await stop();
         expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true });
         await until(() => server.clients.size === 0);
@@ -309,7 +364,7 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         await new Promise((resolve) => unavailable.close(resolve));
         await start({ url: unavailableUrl, tokenSecret: 'homeassistant/token' });
         await status('stale');
-        expect((await request('GET', '/api/probe/probe')).body.running).toBe(true);
+        expect((await request('GET', '/api/probe/probe')).body).toMatchObject({ running: true, haStatus: 'stale', unknown: true });
         expect(output).toContain('Home Assistant: connection failed');
         await stop();
         expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ timersCleared: true, stopped: true });
@@ -413,5 +468,185 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         await status('ready');
         await stop();
         expect(JSON.parse(fs.readFileSync(reportFile, 'utf8'))).toMatchObject({ shared: true, keys: [], timersCleared: true });
+    });
+
+    it('hydrates silently and gives scripts isolated reads and callbacks for attribute changes, removals and deletion', async () => {
+        writeWatcher('first', 0, true);
+        writeWatcher('second');
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_ok' });
+            }
+            if (message.type === 'subscribe_entities') {
+                send(socket, { id: 1, type: 'result', success: true });
+            }
+        };
+        await start();
+        await waitGeneration('first', 0);
+        await waitGeneration('second', 0);
+        await status('loading');
+        send(connections[0], {
+            id: 1,
+            type: 'event',
+            event: { a: { 'light.desk': { s: 'on', a: { brightness: 100, nested: { list: [1, 2] } }, c: 'ctx', lc: 1700000000 } } },
+        });
+        await status('ready');
+        expect(await events()).toEqual({ first: [], second: [] });
+        expect((await request('POST', '/api/first/mutate-read')).body).toEqual({ ok: true });
+        expect((await request('GET', '/api/second/read')).body).toMatchObject({
+            attributes: { nested: { list: [1, 2] } },
+            context: { id: 'ctx' },
+        });
+        send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '+': { a: { brightness: 200 }, lu: 1700000005 } } } } });
+        await until(async () => (await events()).second.length === 1);
+        const heard = await events();
+        expect(heard.first[0].current.attributes.nested.list).toEqual([1, 2, 'current mutation']);
+        expect(heard.second[0]).toMatchObject({
+            current: { state: 'on', attributes: { brightness: 200, nested: { list: [1, 2] } } },
+            previous: { state: 'on', attributes: { brightness: 100, nested: { list: [1, 2] } } },
+            status: 'ready',
+        });
+        expect((await request('GET', '/api/second/read')).body.attributes.nested.list).toEqual([1, 2]);
+        // "-" removes only the named attribute, not the untouched nested attributes.
+        send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '-': { a: ['brightness'] } } } } });
+        await until(async () => (await events()).second.length === 2);
+        expect((await events()).second[1].current.attributes).toEqual({ nested: { list: [1, 2] } });
+        send(connections[0], { id: 1, type: 'event', event: { r: ['light.desk'] } });
+        await until(async () => (await events()).second.length === 3);
+        expect((await events()).second[2]).toMatchObject({
+            current: null,
+            previous: { entity_id: 'light.desk', attributes: { nested: { list: [1, 2] } } },
+        });
+        expect((await request('GET', '/api/second/read')).body).toBeNull();
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_entities')).toEqual([{ id: 1, type: 'subscribe_entities' }]);
+        assertPrivate(await events());
+    });
+
+    it('also hydrates an empty snapshot silently before notifying scripts of a newly added entity', async () => {
+        writeWatcher('first');
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_ok' });
+            }
+            if (message.type === 'subscribe_entities') {
+                send(socket, { id: 1, type: 'result', success: true });
+            }
+        };
+        await start();
+        await waitGeneration('first', 0);
+        send(connections[0], { id: 1, type: 'event', event: { a: {} } });
+        await status('ready');
+        expect(await events()).toEqual({ first: [] });
+        send(connections[0], { id: 1, type: 'event', event: { a: { 'light.desk': { s: 'off', a: {}, c: 'ctx', lc: 1700000000 } } } });
+        await until(async () => (await events()).first.length === 1);
+        expect((await events()).first[0]).toMatchObject({ current: { state: 'off' }, previous: null });
+    });
+
+    it('removes callbacks on repeated saves, manual cancellation, script stop and deletion without disconnecting other scripts', async () => {
+        writeWatcher('first');
+        writeWatcher('second');
+        await start(undefined, { watch: true });
+        await until(() => /watch .* initialized/.test(output));
+        await waitGeneration('first', 0);
+        await waitGeneration('second', 0);
+        await status('ready');
+        const change = (brightness) => send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '+': { a: { brightness } } } } } });
+        change(101);
+        await until(async () => (await events()).second.length === 1);
+        for (let generation = 1; generation <= 3; generation++) {
+            const saved = await request('PUT', '/she/scripts/first.js', { content: watcherSource('first', generation) });
+            expect(saved.body.ok).toBe(true);
+            await waitGeneration('first', generation);
+            change(101 + generation);
+            await until(async () => (await events()).second.length === generation + 1);
+            const heard = await events();
+            expect(heard.first).toHaveLength(generation + 1);
+            expect(heard.first.at(-1).generation).toBe(generation);
+        }
+        await request('POST', '/api/first/cancel');
+        change(105);
+        await until(async () => (await events()).second.length === 5);
+        expect((await events()).first).toHaveLength(4);
+        await request('PUT', '/she/scripts/first.js', { content: watcherSource('first', 4) });
+        await waitGeneration('first', 4);
+        change(106);
+        await until(async () => (await events()).second.length === 6);
+        expect((await events()).first).toHaveLength(5);
+
+        fs.writeFileSync(path.join(dataDir, 'scripts', '.shedisable-first.js'), '');
+        await until(async () => (await request('GET', '/api/first/generation')).status === 404);
+        change(107);
+        await until(async () => (await events()).second.length === 7);
+        expect((await events()).first).toHaveLength(5);
+        expect((await request('DELETE', '/she/scripts/second.js')).body.ok).toBe(true);
+        await until(async () => (await request('GET', '/api/second/generation')).status === 404);
+        change(108);
+        await sleep(60);
+        expect((await events()).second).toHaveLength(7);
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_entities')).toHaveLength(1);
+        await status('ready');
+    });
+
+    it('callbacks read the fully reconciled cache on reconnect, with no notification for identical snapshots', async () => {
+        writeWatcher('first');
+        await start();
+        await waitGeneration('first', 0);
+        await status('ready');
+        send(connections[0], { id: 1, type: 'event', event: { a: { 'sensor.gone': { s: 'old', a: {}, c: 'ctx', lc: 1700000000 } } } });
+        await until(async () => (await request('GET', '/api/first/read?entity=sensor.gone')).body?.state === 'old');
+        onRequest = (socket, message) => {
+            if (message.type === 'auth') {
+                send(socket, { type: 'auth_ok' });
+            }
+            if (message.type === 'subscribe_entities') {
+                send(socket, { id: 1, type: 'result', success: true });
+            }
+        };
+        connections[0].terminate();
+        await status('stale');
+        expect((await request('GET', '/api/probe/probe')).body.haStatus).toBe('stale');
+        expect((await request('GET', '/api/first/read')).body.attributes.brightness).toBe(100);
+        await until(() => requests.filter((message) => message.type === 'subscribe_entities').length === 2);
+        const snapshot = {
+            'light.desk': { s: 'on', a: { brightness: 250 }, c: 'ctx', lc: 1700000000 },
+            'sensor.other': { s: 'fresh', a: {}, c: 'ctx', lc: 1700000000 },
+        };
+        send(connections[1], { id: 1, type: 'event', event: { a: snapshot } });
+        await until(async () => (await events()).first.length === 1);
+        expect((await events()).first[0]).toMatchObject({
+            current: { attributes: { brightness: 250 } },
+            previous: { attributes: { brightness: 100 } },
+            other: { state: 'fresh' },
+            removed: null,
+            status: 'ready',
+        });
+        connections[1].terminate();
+        await until(() => requests.filter((message) => message.type === 'subscribe_entities').length === 3);
+        send(connections[2], { id: 1, type: 'event', event: { a: snapshot } });
+        await status('ready');
+        expect((await events()).first).toHaveLength(1);
+    });
+
+    it('attributes callback errors to the script domain and continues notifying other scripts', async () => {
+        fs.writeFileSync(
+            path.join(dataDir, 'scripts', 'thrower.js'),
+            `
+            she.ha.sub('light.desk', () => { throw new Error('HA callback failure marker'); });
+            she.api.get('/ready', () => ({ ready: true }));
+        `,
+        );
+        writeWatcher('second');
+        await start();
+        await until(async () => (await request('GET', '/api/thrower/ready')).status === 200);
+        await waitGeneration('second', 0);
+        await status('ready');
+        send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '+': { a: { brightness: 200 } } } } } });
+        await until(async () => (await events()).second.length === 1);
+        await until(() => output.includes('thrower.js: Error: HA callback failure marker'));
+        expect(output).not.toContain('Home Assistant: subscriber callback failed');
+        await status('ready');
+        assertPrivate(output);
     });
 });

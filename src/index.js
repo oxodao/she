@@ -308,6 +308,12 @@ if (config.homeAssistant !== undefined) {
     }
 }
 const haUnavailableStatus = config.homeAssistant === undefined ? 'disabled' : 'stale';
+// Share only read/subscription functions with sandbox modules, never the client or credentials.
+const ha = Object.freeze({
+    getState: (entityId) => haClient?.getState(entityId),
+    sub: (entityId, callback) => haClient?.sub(entityId, callback),
+    status: () => haClient?.status() ?? haUnavailableStatus,
+});
 if (typeof config.port !== 'undefined') require('./web/broker-api').setStore(store);
 // Additional brokers: name → SecondaryBroker; filled below once the primary is set up.
 // Their topics live under `mqtt@<name>::`, so everything that reads `mqtt::` keeps seeing the primary only.
@@ -819,7 +825,7 @@ const statsSnapshot = () => {
         heapLimit: _heapLimit,
         cpus: _cpus,
         mqttConnected: !!config.url && connected,
-        homeAssistant: haClient?.status() ?? haUnavailableStatus,
+        homeAssistant: ha.status(),
         heartbeatThreshold: _heartbeatThreshold,
         resources: _processStats.activeResources(),
         statsTopic: _statsSeconds > 0 && config.url ? STATS_TOPIC : null,
@@ -2300,6 +2306,7 @@ function runScript(script, name, _origin, source) {
             scriptFile: name,
             mqttScope,
             store,
+            ha,
             onUnload: (fn) => {
                 _myHooks.add(fn);
                 return () => _myHooks.delete(fn);
