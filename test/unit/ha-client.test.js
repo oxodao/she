@@ -478,4 +478,283 @@ describe('HaClient — real WebSocket transport, compact entity subscription', (
         await ready({ url: url.replace('http:', 'ws:') + '/proxy/api/websocket' });
         expect(connections[0].path).toBe('/proxy/api/websocket');
     });
+
+    describe('callService', () => {
+        const calls = () => requests.filter((request) => request.type === 'call_service');
+        const result = (socket, id, value) => send(socket, { type: 'result', id, success: true, result: value });
+
+        it('routes concurrent results out of order, sharing increasing IDs with heartbeats, without optimistic writes', async () => {
+            const socket = await ready({ heartbeatMs: 15 });
+            const callback = jest.fn();
+            client.sub('light.desk', callback);
+            const before = client.getState('light.desk');
+            const first = client.callService('light', 'turn_off', { target: { entity_id: 'light.desk' }, data: { transition: 2 } });
+            await until(() => requests.some((request) => request.type === 'ping'));
+            const second = client.callService('climate', 'set_temperature', { data: { temperature: 21 } });
+            await until(() => calls().length === 2);
+            expect(calls()[0]).toEqual({
+                id: 2,
+                type: 'call_service',
+                domain: 'light',
+                service: 'turn_off',
+                target: { entity_id: 'light.desk' },
+                service_data: { transition: 2 },
+            });
+            const commandIds = requests.filter((request) => request.id !== undefined).map((request) => request.id);
+            expect(commandIds).toEqual([...commandIds].sort((a, b) => a - b));
+            expect(new Set(commandIds).size).toBe(commandIds.length);
+            const haResult = { context: { id: 'action-context', parent_id: null, user_id: 'user' } };
+            result(socket, calls()[1].id, haResult);
+            await expect(second).resolves.toEqual(haResult);
+            expect(client._pendingCalls.size).toBe(1);
+            result(socket, calls()[0].id, null);
+            await expect(first).resolves.toBeNull();
+            expect(client._pendingCalls.size).toBe(0);
+            expect(client.getState('light.desk')).toEqual(before);
+            expect(callback).not.toHaveBeenCalled();
+            event(socket, { c: { 'light.desk': { '+': { s: 'off', lc: LU } } } });
+            await until(() => callback.mock.calls.length === 1);
+            expect(client.getState('light.desk').state).toBe('off');
+        });
+
+        it.each(['unauthorized', 'service_validation_error', 'timeout', TOKEN, { message: TOKEN }, null])('isolates and sanitizes HA errors (%j)', async (code) => {
+            const socket = await ready();
+            const failed = client.callService('light', 'turn_on');
+            const other = client.callService('light', 'turn_off');
+            await until(() => calls().length === 2);
+            send(socket, { type: 'result', id: calls()[0].id, success: false, error: { code, message: TOKEN, translation_placeholders: { token: TOKEN } } });
+            const error = await failed.catch((value) => value);
+            const expectedCode = ['unauthorized', 'service_validation_error', 'timeout'].includes(code) ? code : 'unknown_error';
+            expect(error).toMatchObject({ name: 'HaServiceError', code: expectedCode });
+            expect(error.message).toContain(expectedCode);
+            if (code === 'timeout') {
+                expect(error.message).toContain('outcome unknown');
+            }
+            expect(String(error.stack) + JSON.stringify(error)).not.toContain(TOKEN);
+            result(socket, calls()[1].id, { context: { id: 'other' } });
+            await expect(other).resolves.toEqual({ context: { id: 'other' } });
+            event(socket, { r: ['light.desk'] });
+            await until(() => client.getState('light.desk') === undefined);
+            expect(client.status()).toBe('ready');
+            expect(log.warn).not.toHaveBeenCalled();
+            expect(calls()).toHaveLength(2);
+        });
+
+        it.each(['disabled', 'loading', 'stale', 'stopped'])('refuses calls while %s without sending or tracking them', async (state) => {
+            if (state === 'disabled') {
+                create({ url: undefined, token: undefined }).start();
+            } else if (state === 'loading') {
+                onRequest = () => {};
+                create().start();
+            } else if (state === 'stale') {
+                create({ url: 'invalid' }).start();
+            } else {
+                await ready();
+                client.stop();
+            }
+            await expect(client.callService('light', 'turn_on')).rejects.toMatchObject({ code: 'not_ready' });
+            expect(client._pendingCalls.size).toBe(0);
+            expect(calls()).toHaveLength(0);
+        });
+
+        it('expires calls independently, ignores unknown/duplicate/late results and never resends', async () => {
+            const socket = await ready({ timeoutMs: 90, heartbeatMs: 15 });
+            const controller = new AbortController();
+            const remove = jest.spyOn(controller.signal, 'removeEventListener');
+            const expired = client.callService('light', 'turn_on', { signal: controller.signal });
+            await until(() => calls().length === 1);
+            const oldId = calls()[0].id;
+            send(socket, { type: 'result', id: 99999, success: false, error: { code: TOKEN, message: TOKEN } });
+            send(socket, { type: 'result', id: String(oldId), success: true, result: TOKEN });
+            await sleep(45);
+            const next = client.callService('light', 'turn_off');
+            await until(() => calls().length === 2);
+            const error = await expired.catch((value) => value);
+            expect(error).toMatchObject({ code: 'timeout' });
+            expect(error.message).toMatch(/outcome unknown.*may already have executed.*check state before retrying/);
+            expect(client._pendingCalls.size).toBe(1);
+            expect(remove).toHaveBeenCalledTimes(1);
+            result(socket, oldId, TOKEN);
+            await sleep(15);
+            expect(client._pendingCalls.size).toBe(1);
+            result(socket, calls()[1].id, 'next');
+            result(socket, calls()[1].id, TOKEN);
+            await expect(next).resolves.toBe('next');
+            await sleep(110);
+            expect(calls()).toHaveLength(2);
+            expect(client._pendingCalls.size).toBe(0);
+            expect(client.status()).toBe('ready');
+            expect(log.warn).not.toHaveBeenCalled();
+        });
+
+        it('rejects all calls on disconnect, never replays and cannot confuse old IDs or old socket frames after reconnect', async () => {
+            const socket = await ready();
+            const oldSocket = client._socket;
+            const controller = new AbortController();
+            const remove = jest.spyOn(controller.signal, 'removeEventListener');
+            const first = client.callService('light', 'turn_on', { signal: controller.signal });
+            const second = client.callService('light', 'turn_off');
+            await until(() => calls().length === 2);
+            const oldIds = calls().map((call) => call.id);
+            socket.close(1000, TOKEN);
+            await expect(first).rejects.toMatchObject({ code: 'disconnected' });
+            await expect(second).rejects.toMatchObject({ code: 'disconnected' });
+            expect(client._pendingCalls.size).toBe(0);
+            expect(remove).toHaveBeenCalledTimes(1);
+            await until(() => connections.length === 2 && client.status() === 'ready');
+            expect(calls()).toHaveLength(2);
+            const next = client.callService('light', 'turn_on');
+            await until(() => calls().length === 3);
+            const nextId = calls()[2].id;
+            expect(nextId).toBeGreaterThan(Math.max(...oldIds));
+            // Even an old socket frame claiming a current ID cannot settle the call.
+            oldSocket.emit('message', Buffer.from(JSON.stringify({ type: 'result', id: nextId, success: true, result: TOKEN })), false);
+            for (const id of oldIds) {
+                result(connections[1].socket, id, TOKEN);
+            }
+            await sleep(15);
+            expect(client._pendingCalls.size).toBe(1);
+            result(connections[1].socket, nextId, 'fresh');
+            await expect(next).resolves.toBe('fresh');
+            expect(JSON.stringify(log.warn.mock.calls)).not.toContain(TOKEN);
+        });
+
+        it('cleans up every call timer and abort listener synchronously on terminal stop', async () => {
+            await ready();
+            const setTimer = jest.spyOn(global, 'setTimeout');
+            const controller = new AbortController();
+            const remove = jest.spyOn(controller.signal, 'removeEventListener');
+            const first = client.callService('light', 'turn_on', { signal: controller.signal });
+            const second = client.callService('light', 'turn_off');
+            const callTimers = setTimer.mock.results.map((entry) => entry.value);
+            expect(callTimers).toHaveLength(2);
+            expect(callTimers.every((timer) => !timer._destroyed)).toBe(true);
+            client.stop();
+            client.stop();
+            expect(client._pendingCalls.size).toBe(0);
+            expect(callTimers.every((timer) => timer._destroyed)).toBe(true);
+            expect(remove).toHaveBeenCalledTimes(1);
+            await expect(first).rejects.toMatchObject({ code: 'stopped' });
+            await expect(second).rejects.toMatchObject({ code: 'stopped' });
+            expect(client._deadlineTimer).toBeNull();
+            expect(client._heartbeatTimer).toBeNull();
+            expect(client._retryTimer).toBeNull();
+        });
+
+        it('supports independent AbortSignals before and after sending, cleans listeners, and ignores abort reasons', async () => {
+            const socket = await ready();
+            const controller = new AbortController();
+            controller.abort(TOKEN);
+            await expect(client.callService('light', 'turn_on', { signal: controller.signal })).rejects.toMatchObject({ code: 'cancelled' });
+            expect(calls()).toHaveLength(0);
+            const active = new AbortController();
+            const remove = jest.spyOn(active.signal, 'removeEventListener');
+            const cancelled = client.callService('light', 'turn_on', { signal: active.signal });
+            const otherController = new AbortController();
+            const otherRemove = jest.spyOn(otherController.signal, 'removeEventListener');
+            const other = client.callService('light', 'turn_off', { signal: otherController.signal });
+            await until(() => calls().length === 2);
+            active.abort(new Error(TOKEN));
+            const error = await cancelled.catch((value) => value);
+            expect(error.code).toBe('cancelled');
+            expect(error.message).toContain('does not undo');
+            expect(error.stack).not.toContain(TOKEN);
+            expect(remove).toHaveBeenCalledTimes(1);
+            expect(client._pendingCalls.size).toBe(1);
+            result(socket, calls()[0].id, TOKEN);
+            result(socket, calls()[1].id, null);
+            await expect(other).resolves.toBeNull();
+            expect(otherRemove).toHaveBeenCalledTimes(1);
+            otherController.abort(TOKEN);
+            expect(client._pendingCalls.size).toBe(0);
+        });
+
+        it('rejects malformed or nonserializable inputs without sending or exposing their values', async () => {
+            await ready();
+            const circular = {};
+            circular.self = circular;
+            const throwing = {
+                toJSON() {
+                    throw new Error(TOKEN);
+                },
+            };
+            const invalidCalls = [
+                [null, 'turn_on'],
+                ['light', ''],
+                [TOKEN, 'turn_on'],
+                ['light.bad', 'turn_on'],
+                ['light', 'turn_on', null],
+                ['light', 'turn_on', []],
+                ...[null, [], TOKEN, 12].flatMap((value) => [
+                    ['light', 'turn_on', { target: value }],
+                    ['light', 'turn_on', { data: value }],
+                ]),
+                ...[circular, { value: 1n }, { value: () => {} }, { value: Symbol(TOKEN) }, { value: Infinity }, throwing, { toJSON: () => null }].map((data) => [
+                    'light',
+                    'turn_on',
+                    { data },
+                ]),
+                ['light', 'turn_on', { signal: {} }],
+                [
+                    'light',
+                    'turn_on',
+                    {
+                        get data() {
+                            throw new Error(TOKEN);
+                        },
+                    },
+                ],
+            ];
+            for (const args of invalidCalls) {
+                const error = await client.callService(...args).catch((value) => value);
+                expect(error).toMatchObject({ code: 'invalid_arguments' });
+                expect(error.stack + JSON.stringify(error)).not.toContain(TOKEN);
+            }
+            expect(calls()).toHaveLength(0);
+            expect(client._pendingCalls.size).toBe(0);
+            expect(log.warn).not.toHaveBeenCalled();
+        });
+
+        it('does not send if serialization stops the client', async () => {
+            await ready();
+            const data = {
+                toJSON() {
+                    client.stop();
+
+                    return {};
+                },
+            };
+            await expect(client.callService('light', 'turn_on', { data })).rejects.toMatchObject({ code: 'not_ready' });
+            expect(calls()).toHaveLength(0);
+            expect(client._pendingCalls.size).toBe(0);
+        });
+
+        it.each(['throw', 'callback'])('handles a %s send error without leaking it or leaving pending calls', async (mode) => {
+            await ready({ retryMinMs: 1000 });
+            jest.spyOn(client._socket, 'send').mockImplementation((_data, callback) => {
+                if (mode === 'throw') {
+                    throw new Error(TOKEN);
+                }
+                callback(new Error(TOKEN));
+            });
+            const error = await client.callService('light', 'turn_on').catch((value) => value);
+            expect(error).toMatchObject({ code: 'disconnected' });
+            expect(error.stack + JSON.stringify(log.warn.mock.calls)).not.toContain(TOKEN);
+            expect(client._pendingCalls.size).toBe(0);
+            expect(client.status()).toBe('stale');
+            expect(calls()).toHaveLength(0);
+        });
+
+        it('keeps ignored failures handled while returning the original catchable rejected Promise', async () => {
+            await ready({ timeoutMs: 35 });
+            client.callService('light', 'turn_on');
+            await sleep(60);
+            expect(client._pendingCalls.size).toBe(0);
+            client.stop();
+            client.callService('light', 'turn_off');
+            const caught = client.callService('light', 'turn_off');
+            await expect(caught).rejects.toMatchObject({ code: 'not_ready' });
+            await sleep(10);
+        });
+    });
 });

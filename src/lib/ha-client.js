@@ -17,6 +17,30 @@ const { isDeepStrictEqual } = require('util');
 const PREFIX = 'ha::';
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const copy = (value) => (value === undefined ? undefined : structuredClone(value));
+// Remote messages can contain credentials or arbitrary integration diagnostics.
+// Only known protocol codes may leave the client; never forward their message.
+const SERVICE_ERROR_CODES = new Set([
+    'invalid_format',
+    'not_found',
+    'not_allowed',
+    'not_supported',
+    'unauthorized',
+    'unknown_command',
+    'id_reuse',
+    'home_assistant_error',
+    'service_validation_error',
+    'template_error',
+    'timeout',
+    'unknown_error',
+]);
+
+function serviceError(code, reason) {
+    const error = new Error(`Home Assistant action: ${reason}`);
+    error.name = 'HaServiceError';
+    error.code = code;
+
+    return error;
+}
 
 function requireObject(value) {
     if (!isObject(value)) {
@@ -132,7 +156,7 @@ function applyDiff(previous, diff) {
 }
 
 /**
- * Read-only HA cache client. Construct with { store, url, token, log? }, then start()/stop().
+ * HA cache and action client. Construct with { store, url, token, log? }, then start()/stop().
  * No daemon/config/secrets/sandbox wiring lives here. No configuration means disabled;
  * invalid configuration is stale and does not throw from start(). stop() is terminal.
  *
@@ -175,6 +199,10 @@ class HaClient {
         this._deadlineTimer = null;
         this._heartbeatTimer = null;
         this._subs = new Map();
+        this._pendingCalls = new Map();
+        // Subscription 1 is connection-local. Calls and heartbeats never reuse IDs,
+        // even after reconnect; old socket frames are also discarded by identity.
+        this._nextId = 2;
     }
 
     status() {
@@ -210,6 +238,115 @@ class HaClient {
                 }
             },
         };
+    }
+
+    /**
+     * Resolve with HA's result (normally { context }), not device state confirmation.
+     * signal cancels only local waiting: a sent action cannot be undone or retried safely.
+     * The connection timeout also bounds each call, independently of heartbeat activity.
+     */
+    callService(domain, service, options = {}) {
+        const promise = new Promise((resolve, reject) => {
+            if (this._stopped || this._status !== 'ready' || this._socket?.readyState !== WebSocket.OPEN) {
+                reject(serviceError('not_ready', 'client is not ready; action was not sent'));
+
+                return;
+            }
+
+            let message, signal;
+            try {
+                if (typeof domain !== 'string' || !/^[a-z0-9_]+$/.test(domain) || typeof service !== 'string' || !/^[a-z0-9_]+$/.test(service) || !isObject(options)) {
+                    throw new Error();
+                }
+
+                const { target, data } = options;
+                signal = options.signal;
+                if ((target !== undefined && !isObject(target)) || (data !== undefined && !isObject(data)) || (signal !== undefined && !(signal instanceof AbortSignal))) {
+                    throw new Error();
+                }
+
+                // Snapshot before allocating an ID: getters/toJSON may run user code.
+                // HA calls action parameters "service_data"; target is a separate field.
+                message = JSON.parse(
+                    JSON.stringify({ type: 'call_service', domain, service, target, service_data: data }, (_key, value) => {
+                        if (typeof value === 'function' || typeof value === 'symbol' || (typeof value === 'number' && !Number.isFinite(value))) {
+                            throw new Error();
+                        }
+
+                        return value;
+                    }),
+                );
+                if ((target !== undefined && !isObject(message.target)) || (data !== undefined && !isObject(message.service_data))) {
+                    throw new Error();
+                }
+            } catch {
+                reject(serviceError('invalid_arguments', 'expected domain/service names, object target/data and JSON-serializable values'));
+
+                return;
+            }
+
+            // Serialization can stop the client or abort the caller.
+            if (this._stopped || this._status !== 'ready' || this._socket?.readyState !== WebSocket.OPEN) {
+                reject(serviceError('not_ready', 'client is not ready; action was not sent'));
+
+                return;
+            }
+
+            if (signal?.aborted) {
+                reject(serviceError('cancelled', 'waiting cancelled; action was not sent'));
+
+                return;
+            }
+
+            const socket = this._socket;
+            const id = this._nextId++;
+            message.id = id;
+
+            const finish = (error, result) => {
+                if (!this._pendingCalls.delete(id)) {
+                    return;
+                }
+
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', abort);
+                if (error) {
+                    reject(error);
+
+                    return;
+                }
+
+                resolve(result);
+            };
+
+            const abort = () => {
+                finish(
+                    serviceError(
+                        'cancelled',
+                        'waiting cancelled; action may already have executed; cancellation does not undo it',
+                    ),
+                );
+            }
+
+            const timer = setTimeout(
+                () => finish(
+                    serviceError(
+                        'timeout',
+                        'response timeout; outcome unknown, action may already have executed; check state before retrying',
+                    ),
+                ),
+                this._timeoutMs,
+            );
+
+            this._pendingCalls.set(id, finish);
+            signal?.addEventListener('abort', abort, { once: true });
+            this._send(socket, message);
+        });
+
+        // As with mqtt.command, ignored calls must not add an unhandled rejection.
+        // Return the original promise so await/try-catch still receives the failure.
+        promise.catch(() => {});
+
+        return promise;
     }
 
     start() {
@@ -259,6 +396,7 @@ class HaClient {
         this._retryTimer = null;
         this._clearConnectionTimers();
         this._subs.clear();
+        this._rejectCalls('stopped', 'client stopped; outcome unknown, action may already have executed');
 
         if (this._status !== 'disabled') {
             this._status = 'stale';
@@ -281,6 +419,12 @@ class HaClient {
 
         this._deadlineTimer = null;
         this._heartbeatTimer = null;
+    }
+
+    _rejectCalls(code, reason) {
+        for (const finish of this._pendingCalls.values()) {
+            finish(serviceError(code, reason));
+        }
     }
 
     _deadline(socket) {
@@ -307,7 +451,6 @@ class HaClient {
         this._socket = socket;
         this._phase = 'auth_required';
         this._pingId = null;
-        this._nextId = 2;
 
         socket.on('error', () => this._fail(socket, 'connection failed'));
 
@@ -318,6 +461,7 @@ class HaClient {
 
             this._clearConnectionTimers();
             this._socket = null;
+            this._rejectCalls('disconnected', 'connection closed; outcome unknown, action may already have executed; check state before retrying');
 
             if (this._stopped) {
                 return;
@@ -382,6 +526,7 @@ class HaClient {
         this._phase = 'failed';
         this._status = 'stale';
         this._clearConnectionTimers();
+        this._rejectCalls('disconnected', 'connection failed; outcome unknown, action may already have executed; check state before retrying');
         this._warn(reason);
 
         // Wait for close before retrying: never overlap two sockets, even on failure.
@@ -389,11 +534,15 @@ class HaClient {
     }
 
     _send(socket, message) {
-        socket.send(JSON.stringify(message), (error) => {
-            if (error) {
-                this._fail(socket, 'send failed');
-            }
-        });
+        try {
+            socket.send(JSON.stringify(message), (error) => {
+                if (error) {
+                    this._fail(socket, 'send failed');
+                }
+            });
+        } catch {
+            this._fail(socket, 'send failed');
+        }
     }
 
     _heartbeat(socket) {
@@ -406,6 +555,24 @@ class HaClient {
     }
 
     _receive(socket, message) {
+        if (message.type === 'result' && this._pendingCalls.has(message.id)) {
+            const finish = this._pendingCalls.get(message.id);
+            if (message.success === true) {
+                finish(null, message.result);
+
+                return;
+            }
+
+            const code = SERVICE_ERROR_CODES.has(message.error?.code) ? message.error.code : 'unknown_error';
+            const reason =
+                code === 'timeout'
+                    ? 'HA reported a timeout; outcome unknown, action may already have executed; check state before retrying'
+                    : `HA rejected the action (${code}); check permissions and action parameters`;
+            finish(serviceError(code, reason));
+
+            return;
+        }
+
         if (message.type === 'auth_invalid') {
             this._fail(socket, 'authentication rejected');
 
