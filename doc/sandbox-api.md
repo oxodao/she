@@ -19,6 +19,7 @@ Every `.js` file loaded by **she** runs in an isolated VM sandbox. All sandbox m
 - [she.secrets](#shesecrets)
 - [she.api — Script HTTP routes](#sheapi----script-http-routes)
 - [she.db — sheDB document store](#shedb----shedb-document-store)
+- [she.ha — Home Assistant state](#sheha----home-assistant-state)
 - [she.home — Home model](#shehome----home-model)
 - [she.scene — Scenes](#shescene----scenes)
 - [she.matter — Matter integration](#shematter----matter-integration)
@@ -1099,6 +1100,18 @@ she.schedule('*/1 * * * *', () => {
     she.info('active devices:', devices?.length ?? 0);
 });
 ```
+
+## she.ha -- Home Assistant state
+
+Optional **read-only** access to a Home Assistant instance, separate from the MQTT discovery home model below.
+
+- `she.ha.getState(entityId)` — synchronous deep copy of the HA record, or `undefined`.
+- `she.ha.sub(entityId, (current, previous) => {})` — follow one entity; returns `{ cancel() }`. Deletion delivers `(undefined, previous)`. Unloading the script cancels automatically.
+- `she.ha.status()` — `disabled`, `loading`, `ready`, or `stale`; stale cache remains readable.
+
+Initial hydration is **silent**, and subscribing never replays the current value. Attribute-only changes notify too. Reconnect snapshots reconcile the entire cache before notifying changed entities. Without configuration, reads return `undefined` and subscriptions are inert.
+
+See [Home Assistant](home-assistant.md) for configuration, secure token setup, the exact record/timestamp shape, examples and security boundaries. There are no HA action methods or automatic imports into `she.home`.
 
 ## she.home -- Home model
 
