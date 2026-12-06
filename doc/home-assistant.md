@@ -1,8 +1,8 @@
-# Home Assistant — read-only state access
+# Home Assistant — state and actions
 
-`she.ha` reads and follows entities from a Home Assistant instance. One daemon-owned WebSocket and one unfiltered `subscribe_entities` subscription serve every script; HA's permissions determine which entities are visible. MQTT and sheDB are not required.
+`she.ha` reads and follows entities and calls Home Assistant services/actions. One daemon-owned WebSocket and one unfiltered `subscribe_entities` subscription serve every script, including action calls; HA's permissions determine what the token can read and control. MQTT and sheDB are not required.
 
-This is separate from [`she.home`](home-model.md), which uses MQTT discovery. It does not import entities into the home model, call HA services/actions, or persist the HA cache.
+This is separate from [`she.home`](home-model.md), which uses MQTT discovery. It does not import entities into the home model, create virtual entities, offer `setState`, or persist the HA cache.
 
 ## Configuration
 
@@ -118,10 +118,63 @@ follow.cancel(); // Safe to call more than once.
 
 Callbacks run in the script's domain. Saving/reloading, stopping, or deleting a script cancels its subscriptions automatically. Manual cancellation also removes its unload hook. Other scripts keep their subscriptions and the shared HA connection. When disabled, `sub()` returns an inert cancellable handle without calling the callback, and `getState()` returns `undefined`.
 
+### `she.ha.callService(domain, service, { target, data })`
+
+Calls an HA action over the existing WebSocket connection and returns a Promise of **HA's result**, normally `{ context: { id, parent_id, user_id } }`. Success means HA processed the call, **not that the physical device confirmed the requested state**.
+
+`domain` and `service` are non-empty names containing lowercase letters, digits or underscores, such as `'light'` and `'turn_on'`. The options object can be omitted. Its optional `target` object selects entities, devices or areas using HA's target fields; its optional `data` object contains action parameters (sent as HA's `service_data`). Values must be JSON-serializable. she checks basic argument shape once; HA validates action-specific parameters.
+
+For example, turn on a lamp and set a thermostat each evening. Replace the entity IDs and schedule with your own:
+
+```js
+she.schedule('0 18 * * *', async () => {
+    try {
+        const result = await she.ha.callService('light', 'turn_on', {
+            target: { entity_id: 'light.desk' },
+            data: { brightness: 128 },
+        });
+        she.info('HA processed lamp action; context:', result.context);
+
+        await she.ha.callService('climate', 'set_temperature', {
+            target: { entity_id: 'climate.living_room' },
+            data: { temperature: 21 },
+        });
+    } catch (error) {
+        she.warn('HA action failed:', error.code, error.message);
+        // Check the outcome before deciding whether another call is safe.
+    }
+});
+```
+
+Action success does not optimistically write the cache or invoke `sub()` callbacks. Incoming HA state events remain authoritative; they can arrive before or after the action result. Use `getState()` and `sub()` to observe HA's reported state, not the action result as a device acknowledgement.
+
+#### Failures and lifecycle
+
+- Calls require `ready`. While `disabled`, `loading` or `stale`, or after shutdown, they return a rejected Promise without sending or queueing an action. A status check is not a guarantee: still catch the call's rejection.
+- Each sent call has its own **10-second response timeout**, independent of heartbeats. There is no public timeout, retry or cancellation-signal option.
+- Actions are **never automatically resent**, whether after timeout, disconnection or reconnection. After a sent call times out, disconnects, is cancelled or is stopped, its outcome is **unknown**: HA may already have executed it. Check current state when available and consider the action's effects before retrying; blindly retrying could repeat a toggle, notification or other side effect.
+- Saving/reloading, stopping or deleting a script cancels only that script's pending local waits, releasing their timers and unload hooks. It **does not cancel or undo actions in HA**. Other scripts and the shared connection keep working. Async continuations from an unloaded script cannot send new actions.
+
+Failures reject with an `Error` named `HaServiceError` and a safe `error.code`:
+
+| Code                | Meaning                                                                                |
+| ------------------- | -------------------------------------------------------------------------------------- |
+| `not_ready`         | Client unavailable or not synchronized; action was not sent.                           |
+| `invalid_arguments` | Invalid names, option shapes or JSON values; action was not sent.                      |
+| `timeout`           | No response within 10 seconds, or HA reported a timeout; outcome unknown.              |
+| `disconnected`      | Connection lost or send failed; a sent action's outcome is unknown.                    |
+| `cancelled`         | Script unloaded: pending local wait cancelled, or a later call refused before sending. |
+| `stopped`           | Client shut down while waiting; outcome unknown.                                       |
+| HA codes            | HA rejected the call; check permissions, action name and parameters.                   |
+
+Known HA codes include `unauthorized`, `not_allowed`, `not_found`, `service_validation_error` and `invalid_format`. Unrecognized remote codes become `unknown_error`.
+
+Error messages use local explanations rather than raw remote diagnostics, which could contain credentials. An ignored call does not produce an extra unhandled rejection, but catch failures as above to decide what your automation should do; action failures are not automatically logged individually.
+
 ## Security and implementation choice
 
-`she.ha` exposes neither the token nor connection internals or action methods. It is **not a security boundary for scripts**: scripts are trusted code with the daemon's privileges and can already read `she.secrets.get('homeassistant/token')`. Protect script editing and the secrets key; see [Security](security.md#secrets).
+`she.ha` exposes neither the token nor connection internals. It is **not a security boundary for scripts**: scripts are trusted code with the daemon's privileges and can already read `she.secrets.get('homeassistant/token')`. Protect script editing and the secrets key; see [Security](security.md#secrets).
 
-Use a dedicated HA account with the least privileges needed. The integration only reads states, but this does not restrict what its token could do through other HA clients. Use a base URL without embedded credentials, query strings, or fragments; the client rejects these.
+Use a dedicated HA account with the least privileges needed for the intended reads and actions. A token previously used only for state access may already authorize action calls: enabling this API does not reduce its HA permissions. Use a base URL without embedded credentials, query strings, or fragments; the client rejects these.
 
 The client uses the existing `ws` dependency. Published `home-assistant-js-websocket` **9.9.0** was evaluated using a local WebSocket test server: its public API did not cancel stalled authentication, closing left retry/collection teardown timers pending, and some remote payloads escaped through warnings or unhandled subscription rejections. Those version-specific findings motivated the small custom client; reconsider the official library when those lifecycle and diagnostic guarantees are available. Current validation uses simulated HA servers, not a live installation.
