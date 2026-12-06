@@ -243,9 +243,10 @@ class HaClient {
     /**
      * Resolve with HA's result (normally { context }), not device state confirmation.
      * signal cancels only local waiting: a sent action cannot be undone or retried safely.
+     * An internal fourth argument lets the sandbox own cancellation without rewriting options.
      * The connection timeout also bounds each call, independently of heartbeat activity.
      */
-    callService(domain, service, options = {}) {
+    callService(domain, service, options = {}, signal) {
         const promise = new Promise((resolve, reject) => {
             if (this._stopped || this._status !== 'ready' || this._socket?.readyState !== WebSocket.OPEN) {
                 reject(serviceError('not_ready', 'client is not ready; action was not sent'));
@@ -253,14 +254,14 @@ class HaClient {
                 return;
             }
 
-            let message, signal;
+            let message;
             try {
                 if (typeof domain !== 'string' || !/^[a-z0-9_]+$/.test(domain) || typeof service !== 'string' || !/^[a-z0-9_]+$/.test(service) || !isObject(options)) {
                     throw new Error();
                 }
 
                 const { target, data } = options;
-                signal = options.signal;
+                signal ??= options.signal;
                 if ((target !== undefined && !isObject(target)) || (data !== undefined && !isObject(data)) || (signal !== undefined && !(signal instanceof AbortSignal))) {
                     throw new Error();
                 }

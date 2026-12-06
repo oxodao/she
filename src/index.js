@@ -308,11 +308,12 @@ if (config.homeAssistant !== undefined) {
     }
 }
 const haUnavailableStatus = config.homeAssistant === undefined ? 'disabled' : 'stale';
-// Share only read/subscription functions with sandbox modules, never the client or credentials.
+// Share only HA operations with sandbox modules, never the client or credentials.
 const ha = Object.freeze({
     getState: (entityId) => haClient?.getState(entityId),
     sub: (entityId, callback) => haClient?.sub(entityId, callback),
     status: () => haClient?.status() ?? haUnavailableStatus,
+    callService: (domain, service, options, signal) => haClient?.callService(domain, service, options, signal),
 });
 if (typeof config.port !== 'undefined') require('./web/broker-api').setStore(store);
 // Additional brokers: name → SecondaryBroker; filled below once the primary is set up.

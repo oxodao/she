@@ -2,10 +2,56 @@
 
 module.exports = function (she, ctx = {}) {
     const { ha, scriptDomain, onUnload } = ctx;
+    let unloaded = false;
+    // Keep this lifecycle guard even when no call is pending: an async continuation
+    // from a stopped script must not send a new action.
+    onUnload?.(() => {
+        unloaded = true;
+    });
 
     she.ha = {
         getState: (entityId) => ha?.getState(entityId),
         status: () => ha?.status() ?? 'disabled',
+
+        callService(domain, service, options) {
+            let removeUnloadHook;
+
+            const promise = new Promise((resolve, reject) => {
+                const controller = new AbortController();
+                if (!unloaded) {
+                    // This signal is internal, not part of the script options. Passing
+                    // it separately preserves HaClient's validation of the original options.
+                    removeUnloadHook = onUnload?.(() => controller.abort());
+                }
+
+                const call = unloaded ? undefined : ha?.callService(domain, service, options, controller.signal);
+                if (!call) {
+                    const error = new Error(
+                        unloaded
+                            ? 'Home Assistant action: script unloaded; action was not sent'
+                            : 'Home Assistant action: client is not ready; action was not sent',
+                    );
+
+                    error.name = 'HaServiceError';
+                    error.code = unloaded ? 'cancelled' : 'not_ready';
+                    reject(error);
+
+                    return;
+                }
+
+                call.then(resolve, reject);
+            }).finally(() => {
+                if (typeof removeUnloadHook === 'function') {
+                    removeUnloadHook();
+                }
+            });
+
+            // Handle the returned chain too, not just HaClient's original promise.
+            // Scripts can still await it and catch the same rejection.
+            promise.catch(() => {});
+
+            return promise;
+        },
 
         sub(entityId, callback) {
             if (typeof callback !== 'function') {

@@ -45,6 +45,7 @@ describe('daemon-owned Home Assistant lifecycle', () => {
                 haStatus: she.ha.status(),
                 unknown: she.ha.getState('sensor.unknown') === undefined,
                 events: she.global.haEvents || {},
+                actions: she.global.haActions || {},
                 config: she.config
             }));
         `,
@@ -272,14 +273,68 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         return (await request('GET', '/api/probe/probe')).body.events;
     }
 
-    it('is disabled without configuration; scripts receive an inactive read-only API without any HA connection', async () => {
+    function writeActionScript(name) {
+        fs.writeFileSync(
+            path.join(dataDir, 'scripts', name + '.js'),
+            `
+            she.global.haActions = she.global.haActions || {};
+            const results = she.global.haActions[${JSON.stringify(name)}] = [];
+            she.api.post('/call', (_req, body) => {
+                const promise = she.ha.callService(body.domain, body.service, body.options);
+                if (!body.ignore) {
+                    (async () => {
+                        try {
+                            results.push({ result: await promise });
+                        } catch (error) {
+                            results.push({ error: { name: error.name, code: error.code, message: error.message } });
+                            if (body.afterUnload) {
+                                try {
+                                    await she.ha.callService('light', 'turn_on');
+                                } catch (lateError) {
+                                    results.push({ lateError: { code: lateError.code, message: lateError.message } });
+                                }
+                            }
+                        }
+                    })();
+                }
+                return { accepted: true };
+            });
+            she.api.post('/invalid', async () => {
+                const circular = {};
+                circular.self = circular;
+                const failures = [];
+                for (const args of [
+                    [null, 'turn_on'], ['light', ''],
+                    ['light', 'turn_on', null], ['light', 'turn_on', []],
+                    ['light', 'turn_on', { target: 'light.desk' }],
+                    ['light', 'turn_on', { data: circular }],
+                    ['light', 'turn_on', { data: { brightness: () => 128 } }]
+                ]) {
+                    try {
+                        await she.ha.callService(...args);
+                        failures.push({ unexpectedSuccess: true });
+                    } catch (error) {
+                        failures.push({ name: error.name, code: error.code, message: error.message });
+                    }
+                }
+                return failures;
+            });
+        `,
+        );
+    }
+
+    async function actions() {
+        return (await request('GET', '/api/probe/probe')).body.actions;
+    }
+
+    it('is disabled without configuration; scripts receive an inactive HA API without any HA connection', async () => {
         writeWatcher('first');
         await start('absent');
         const stats = await status('disabled');
         expect(stats.topics).toBe(0);
         expect(connections).toHaveLength(0);
         const probe = (await request('GET', '/api/probe/probe')).body;
-        expect(probe).toMatchObject({ running: true, hasHa: true, haKeys: ['getState', 'status', 'sub'], haStatus: 'disabled', unknown: true });
+        expect(probe).toMatchObject({ running: true, hasHa: true, haKeys: ['callService', 'getState', 'status', 'sub'], haStatus: 'disabled', unknown: true });
         expect(probe.config).not.toHaveProperty('homeAssistant');
         await waitGeneration('first', 0);
         expect((await request('GET', '/api/first/read')).body).toBeNull();
@@ -648,5 +703,151 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         expect(output).not.toContain('Home Assistant: subscriber callback failed');
         await status('ready');
         assertPrivate(output);
+    });
+
+    it('commands a light and thermostat from two scripts, routes out-of-order results and only updates state on HA events', async () => {
+        writeActionScript('first');
+        writeActionScript('second');
+        writeWatcher('watcher');
+        await start();
+        await status('ready');
+        const light = { domain: 'light', service: 'turn_on', options: { target: { entity_id: 'light.desk' }, data: { brightness: 128 } } };
+        const climate = { domain: 'climate', service: 'set_temperature', options: { target: { entity_id: 'climate.room' }, data: { temperature: 21 } } };
+        expect((await request('POST', '/api/first/call', light)).body).toEqual({ accepted: true });
+        expect((await request('POST', '/api/second/call', climate)).body).toEqual({ accepted: true });
+        await until(() => requests.filter((message) => message.type === 'call_service').length === 2);
+        const [lightCall, climateCall] = requests.filter((message) => message.type === 'call_service');
+        expect(lightCall).toEqual({
+            id: expect.any(Number),
+            type: 'call_service',
+            domain: 'light',
+            service: 'turn_on',
+            target: light.options.target,
+            service_data: light.options.data,
+        });
+        expect(climateCall).toEqual({
+            id: expect.any(Number),
+            type: 'call_service',
+            domain: 'climate',
+            service: 'set_temperature',
+            target: climate.options.target,
+            service_data: climate.options.data,
+        });
+        send(connections[0], { type: 'result', id: climateCall.id, success: true, result: { context: { id: 'climate-action' } } });
+        await until(async () => (await actions()).second.length === 1);
+        expect((await actions()).first).toEqual([]);
+        send(connections[0], { type: 'result', id: lightCall.id, success: true, result: { context: { id: 'light-action' } } });
+        await until(async () => (await actions()).first.length === 1);
+        expect(await actions()).toEqual({
+            first: [{ result: { context: { id: 'light-action' } } }],
+            second: [{ result: { context: { id: 'climate-action' } } }],
+        });
+        expect((await request('GET', '/api/watcher/read')).body.attributes.brightness).toBe(100);
+        expect((await events()).watcher).toEqual([]);
+        send(connections[0], { id: 1, type: 'event', event: { c: { 'light.desk': { '+': { a: { brightness: 128 }, lu: 1700000005 } } } } });
+        await until(async () => (await events()).watcher.length === 1);
+        expect((await request('GET', '/api/watcher/read')).body.attributes.brightness).toBe(128);
+        const original = onRequest;
+        onRequest = (socket, message) => {
+            original(socket, message);
+            if (message.type === 'call_service') {
+                send(socket, { id: message.id, type: 'result', success: true, result: null });
+            }
+        };
+        for (let index = 0; index < 5; index++) {
+            await request('POST', '/api/first/call', light);
+        }
+        await until(async () => (await actions()).first.length === 6);
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_entities')).toHaveLength(1);
+        expect(output).not.toContain('unhandled promise rejection');
+        assertPrivate([await actions(), output]);
+    });
+
+    it('rejects invalid script arguments and HA errors safely, including ignored rejections', async () => {
+        writeActionScript('first');
+        const original = onRequest;
+        onRequest = (socket, message) => {
+            original(socket, message);
+            if (message.type === 'call_service') {
+                send(socket, { type: 'result', id: message.id, success: false, error: { code: 'service_validation_error', message: `${TOKEN} ${REMOTE_ERROR}` } });
+            }
+        };
+        await start();
+        await status('ready');
+        const invalid = await request('POST', '/api/first/invalid');
+        expect(invalid.status).toBe(200);
+        expect(invalid.body).toHaveLength(7);
+        for (const error of invalid.body) {
+            expect(error).toMatchObject({ name: 'HaServiceError', code: 'invalid_arguments' });
+        }
+        expect(requests.filter((message) => message.type === 'call_service')).toHaveLength(0);
+        const command = { domain: 'light', service: 'turn_on', options: { data: { brightness: 9999 } } };
+        await request('POST', '/api/first/call', command);
+        await until(async () => (await actions()).first.length === 1);
+        expect((await actions()).first[0]).toMatchObject({ error: { name: 'HaServiceError', code: 'service_validation_error' } });
+        await request('POST', '/api/first/call', { ...command, ignore: true });
+        await until(() => requests.filter((message) => message.type === 'call_service').length === 2);
+        await sleep(50);
+        await status('ready');
+        expect(output).not.toContain('unhandled promise rejection');
+        expect(output).not.toContain('HaServiceError');
+        assertPrivate([invalid.body, await actions(), output]);
+    });
+
+    it.each(['disabled', 'unavailable', 'loading'])('returns rejected script promises when HA is %s', async (state) => {
+        writeActionScript('first');
+        let configuration = 'absent';
+        if (state === 'unavailable') {
+            secrets.remove('homeassistant', 'token');
+            configuration = { url, tokenSecret: 'homeassistant/token' };
+        }
+        if (state === 'loading') {
+            onRequest = () => {};
+            configuration = { url, tokenSecret: 'homeassistant/token' };
+        }
+        await start(configuration);
+        await status(state === 'unavailable' ? 'stale' : state);
+        const command = { domain: 'light', service: 'turn_on' };
+        await request('POST', '/api/first/call', command);
+        await request('POST', '/api/first/call', { ...command, ignore: true });
+        await until(async () => (await actions()).first.length === 1);
+        expect((await actions()).first[0]).toMatchObject({ error: { name: 'HaServiceError', code: 'not_ready' } });
+        expect(requests.filter((message) => message.type === 'call_service')).toHaveLength(0);
+        await sleep(30);
+        expect(output).not.toContain('unhandled promise rejection');
+        assertPrivate([await actions(), output]);
+    });
+
+    it('unloading one script releases its calls, refuses follow-up actions and leaves another script and connection intact', async () => {
+        writeActionScript('first');
+        writeActionScript('second');
+        await start(undefined, { watch: true });
+        await until(() => /watch .* initialized/.test(output));
+        await status('ready');
+        const command = { domain: 'light', service: 'turn_on' };
+        await request('POST', '/api/first/call', { ...command, afterUnload: true });
+        await request('POST', '/api/first/call', { ...command, ignore: true });
+        await request('POST', '/api/second/call', command);
+        await until(() => requests.filter((message) => message.type === 'call_service').length === 3);
+        const calls = requests.filter((message) => message.type === 'call_service');
+        fs.writeFileSync(path.join(dataDir, 'scripts', '.shedisable-first.js'), '');
+        await until(async () => (await actions()).first.length === 2);
+        const firstResults = (await actions()).first;
+        expect(firstResults[0]).toMatchObject({ error: { code: 'cancelled' } });
+        expect(firstResults[0].error.message).toContain('does not undo');
+        expect(firstResults[1]).toMatchObject({ lateError: { code: 'cancelled' } });
+        expect((await actions()).second).toEqual([]);
+        for (const call of calls) {
+            send(connections[0], { type: 'result', id: call.id, success: true, result: { context: { id: `action-${call.id}` } } });
+        }
+        await until(async () => (await actions()).second.length === 1);
+        expect((await actions()).second).toEqual([{ result: { context: { id: `action-${calls[2].id}` } } }]);
+        expect((await actions()).first).toEqual(firstResults);
+        await status('ready');
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'call_service')).toHaveLength(3);
+        expect(output).not.toContain('unhandled promise rejection');
+        assertPrivate([await actions(), output]);
     });
 });
