@@ -27,9 +27,7 @@ module.exports = function (she, ctx = {}) {
                 const call = unloaded ? undefined : ha?.callService(domain, service, options, controller.signal);
                 if (!call) {
                     const error = new Error(
-                        unloaded
-                            ? 'Home Assistant action: script unloaded; action was not sent'
-                            : 'Home Assistant action: client is not ready; action was not sent',
+                        unloaded ? 'Home Assistant action: script unloaded; action was not sent' : 'Home Assistant action: client is not ready; action was not sent',
                     );
 
                     error.name = 'HaServiceError';

@@ -98,7 +98,7 @@ function expand(entityId, compact) {
  *   s = state string (e.g. "on"); c = context (id, parent_id, user_id).
  *   a = attributes (e.g. brightness); under "-", a is a list of attribute names.
  *   lc = last_changed; lu = last_updated (Unix timestamps in seconds).
- * 
+ *
  * Missing fields keep their previous values. Attribute updates are shallow merges,
  * not replacements of the full attributes object.
  */
@@ -320,21 +320,11 @@ class HaClient {
             };
 
             const abort = () => {
-                finish(
-                    serviceError(
-                        'cancelled',
-                        'waiting cancelled; action may already have executed; cancellation does not undo it',
-                    ),
-                );
-            }
+                finish(serviceError('cancelled', 'waiting cancelled; action may already have executed; cancellation does not undo it'));
+            };
 
             const timer = setTimeout(
-                () => finish(
-                    serviceError(
-                        'timeout',
-                        'response timeout; outcome unknown, action may already have executed; check state before retrying',
-                    ),
-                ),
+                () => finish(serviceError('timeout', 'response timeout; outcome unknown, action may already have executed; check state before retrying')),
                 this._timeoutMs,
             );
 
@@ -632,14 +622,11 @@ class HaClient {
                 if (current === undefined) {
                     this._store.delete(PREFIX + entityId);
                 } else {
-                    this._store.setObject(
-                        PREFIX + entityId,
-                        {
-                            val: current,
-                            ts: Date.parse(current.last_updated),
-                            lc: Date.parse(current.last_changed),
-                        }
-                    );
+                    this._store.setObject(PREFIX + entityId, {
+                        val: current,
+                        ts: Date.parse(current.last_updated),
+                        lc: Date.parse(current.last_changed),
+                    });
                 }
             }
 
@@ -664,12 +651,7 @@ class HaClient {
             return;
         }
 
-        if (
-            message.type === 'pong'
-            && this._phase === 'ready'
-            && this._pingId !== null
-            && message.id === this._pingId
-        ) {
+        if (message.type === 'pong' && this._phase === 'ready' && this._pingId !== null && message.id === this._pingId) {
             this._pingId = null;
             clearTimeout(this._deadlineTimer);
             this._deadlineTimer = null;
@@ -682,10 +664,7 @@ class HaClient {
 
         // A subscription snapshot contains only "a" (all entities), never
         // "c" (partial changes) or "r" (removed entity IDs).
-        if (
-            snapshot
-            && (!isObject(event.a) || event.c !== undefined || event.r !== undefined)
-        ) {
+        if (snapshot && (!isObject(event.a) || event.c !== undefined || event.r !== undefined)) {
             throw new Error('Expected snapshot');
         }
 
