@@ -292,6 +292,14 @@ const lineOf = (file) => callerLine(file)?.line ?? null;
 const sandboxModules = [];
 const store = new StateStore();
 const HaClient = require('./lib/ha-client');
+// yargs flattens an empty object away. Preserve its presence for frontend navigation
+// without changing the existing script API's disabled behavior for an empty block.
+let haConfigured = config.homeAssistant !== undefined;
+try {
+    haConfigured ||= Object.hasOwn(JSON.parse(fs.readFileSync(config.config, 'utf8')), 'homeAssistant');
+} catch {
+    // The configuration loader already handles missing/invalid files.
+}
 
 // Startup only: secrets validates the reference; HaClient validates the URL.
 // Keep the token out of config, and reject plain fields (public in the secrets API).
@@ -312,9 +320,11 @@ const haUnavailableStatus = config.homeAssistant === undefined ? 'disabled' : 's
 const ha = Object.freeze({
     getState: (entityId) => haClient?.getState(entityId),
     sub: (entityId, callback) => haClient?.sub(entityId, callback),
+    subEvent: (eventType, callback) => haClient?.subEvent(eventType, callback),
     status: () => haClient?.status() ?? haUnavailableStatus,
     callService: (domain, service, options, signal) => haClient?.callService(domain, service, options, signal),
 });
+require('./web/ha-api').init(haClient, haConfigured);
 if (typeof config.port !== 'undefined') require('./web/broker-api').setStore(store);
 // Additional brokers: name → SecondaryBroker; filled below once the primary is set up.
 // Their topics live under `mqtt@<name>::`, so everything that reads `mqtt::` keeps seeing the primary only.
@@ -827,6 +837,8 @@ const statsSnapshot = () => {
         cpus: _cpus,
         mqttConnected: !!config.url && connected,
         homeAssistant: ha.status(),
+        homeAssistantConfigured: haConfigured,
+        homeAssistantEvents: require('./web/ha-api').metadata().eventStatus,
         heartbeatThreshold: _heartbeatThreshold,
         resources: _processStats.activeResources(),
         statsTopic: _statsSeconds > 0 && config.url ? STATS_TOPIC : null,

@@ -200,13 +200,86 @@ class HaClient {
         this._heartbeatTimer = null;
         this._subs = new Map();
         this._pendingCalls = new Map();
-        // Subscription 1 is connection-local. Calls and heartbeats never reuse IDs,
+        this._eventSubs = new Set();
+        this._observers = new Set();
+        this._eventStatus = this._status === 'disabled' ? 'disabled' : 'loading';
+        this._eventError = null;
+        this._eventId = null;
+        this._eventTimer = null;
+        this._revision = 0;
+        // Subscription 1 is connection-local. Event subscriptions, calls and heartbeats never reuse IDs,
         // even after reconnect; old socket frames are also discarded by identity.
         this._nextId = 2;
     }
 
     status() {
         return this._status;
+    }
+
+    metadata() {
+        return { status: this._status, eventStatus: this._eventStatus, eventError: this._eventError };
+    }
+
+    snapshot() {
+        const entities = this._store
+            .keys(PREFIX)
+            .sort()
+            .map((key) => copy(this._store.get(key)));
+
+        return { ...this.metadata(), revision: this._revision, entities };
+    }
+
+    observe(callback) {
+        return this._listen(this._observers, callback);
+    }
+
+    subEvent(eventType, callback) {
+        if (eventType !== 'automation_triggered' || typeof callback !== 'function') {
+            throw new TypeError('HaClient.subEvent requires automation_triggered and a callback');
+        }
+
+        return this._listen(this._eventSubs, callback);
+    }
+
+    _listen(listeners, callback) {
+        if (typeof callback !== 'function') {
+            throw new TypeError('Expected a callback');
+        }
+
+        const subscription = { callback };
+        if (!this._stopped && this._status !== 'disabled') {
+            listeners.add(subscription);
+        }
+
+        return { cancel: () => listeners.delete(subscription) };
+    }
+
+    _deliver(listeners, payload) {
+        for (const subscription of Array.from(listeners)) {
+            if (this._stopped) {
+                return;
+            }
+            if (!listeners.has(subscription)) {
+                continue;
+            }
+
+            try {
+                subscription.callback(copy(payload));
+            } catch {
+                this._warn('subscriber callback failed');
+            }
+        }
+    }
+
+    _setStatus(status, eventStatus = this._eventStatus, eventError = this._eventError) {
+        if (status === this._status && eventStatus === this._eventStatus && eventError === this._eventError) {
+            return;
+        }
+
+        this._status = status;
+        this._eventStatus = eventStatus;
+        this._eventError = eventError;
+        this._deliver(this._observers, { type: 'ha:status', ...this.metadata() });
     }
 
     getState(entityId) {
@@ -364,7 +437,7 @@ class HaClient {
 
             this._endpoint = url.href;
         } catch {
-            this._status = 'stale';
+            this._setStatus('stale', 'stale', null);
             this._warn('invalid configuration');
 
             return this;
@@ -387,10 +460,14 @@ class HaClient {
         this._retryTimer = null;
         this._clearConnectionTimers();
         this._subs.clear();
+        this._eventSubs.clear();
+        this._observers.clear();
         this._rejectCalls('stopped', 'client stopped; outcome unknown, action may already have executed');
 
         if (this._status !== 'disabled') {
             this._status = 'stale';
+            this._eventStatus = 'stale';
+            this._eventError = null;
         }
 
         if (this._socket) {
@@ -407,9 +484,12 @@ class HaClient {
     _clearConnectionTimers() {
         clearTimeout(this._deadlineTimer);
         clearTimeout(this._heartbeatTimer);
+        clearTimeout(this._eventTimer);
 
         this._deadlineTimer = null;
         this._heartbeatTimer = null;
+        this._eventTimer = null;
+        this._eventId = null;
     }
 
     _rejectCalls(code, reason) {
@@ -432,7 +512,7 @@ class HaClient {
         try {
             socket = new WebSocket(this._endpoint, { handshakeTimeout: this._timeoutMs });
         } catch {
-            this._status = 'stale';
+            this._setStatus('stale', 'stale', null);
             this._warn('connection failed');
             this._retry();
 
@@ -462,7 +542,7 @@ class HaClient {
                 this._warn('connection closed');
             }
 
-            this._status = 'stale';
+            this._setStatus('stale', 'stale', null);
             this._retry();
         });
 
@@ -515,7 +595,7 @@ class HaClient {
         }
 
         this._phase = 'failed';
-        this._status = 'stale';
+        this._setStatus('stale', 'stale', null);
         this._clearConnectionTimers();
         this._rejectCalls('disconnected', 'connection failed; outcome unknown, action may already have executed; check state before retrying');
         this._warn(reason);
@@ -546,6 +626,49 @@ class HaClient {
     }
 
     _receive(socket, message) {
+        if (message.id === this._eventId && message.type === 'result' && this._eventStatus === 'loading') {
+            clearTimeout(this._eventTimer);
+            this._eventTimer = null;
+            this._setStatus(this._status, message.success === true ? 'ready' : 'error', message.success === true ? null : 'subscription_rejected');
+
+            return;
+        }
+
+        if (message.id === this._eventId && message.type === 'event' && this._eventStatus === 'ready') {
+            let payload;
+            try {
+                const incoming = message.event;
+                requireObject(incoming);
+                requireObject(incoming.data);
+                requireObject(incoming.context);
+                if (
+                    incoming.event_type !== 'automation_triggered' ||
+                    typeof incoming.origin !== 'string' ||
+                    typeof incoming.time_fired !== 'string' ||
+                    !Number.isFinite(Date.parse(incoming.time_fired))
+                ) {
+                    throw new Error('Invalid event');
+                }
+
+                payload = {
+                    event_type: 'automation_triggered',
+                    data: incoming.data,
+                    origin: incoming.origin,
+                    time_fired: incoming.time_fired,
+                    context: context(incoming.context),
+                };
+            } catch {
+                this._setStatus(this._status, 'error', 'invalid_event');
+
+                return;
+            }
+
+            this._deliver(this._observers, { type: 'ha:event', event: payload, ts: Date.now() });
+            this._deliver(this._eventSubs, payload);
+
+            return;
+        }
+
         if (message.type === 'result' && this._pendingCalls.has(message.id)) {
             const finish = this._pendingCalls.get(message.id);
             if (message.success === true) {
@@ -581,7 +704,22 @@ class HaClient {
         if (message.type === 'auth_ok' && this._phase === 'auth_ok') {
             this._phase = 'subscribing';
             this._send(socket, { id: 1, type: 'subscribe_entities' });
+            if (this._stopped || this._phase === 'failed') {
+                return;
+            }
+
             this._deadline(socket);
+            this._setStatus(this._status, 'loading', null);
+            if (this._stopped || this._phase === 'failed') {
+                return;
+            }
+
+            this._eventId = this._nextId++;
+            this._eventTimer = setTimeout(() => {
+                this._eventTimer = null;
+                this._setStatus(this._status, 'error', 'timeout');
+            }, this._timeoutMs);
+            this._send(socket, { id: this._eventId, type: 'subscribe_events', event_type: 'automation_triggered' });
 
             return;
         }
@@ -642,6 +780,19 @@ class HaClient {
                 clearTimeout(this._deadlineTimer);
                 this._deadlineTimer = null;
                 this._heartbeat(socket);
+            }
+
+            if (snapshot) {
+                this._revision++;
+                this._deliver(this._observers, { type: 'ha:snapshot', ...this.snapshot() });
+            } else if (changes.length) {
+                this._revision++;
+                this._deliver(this._observers, {
+                    type: 'ha:entities',
+                    revision: this._revision,
+                    ts: Date.now(),
+                    changes: changes.map(([entityId, current, previous]) => ({ entity_id: entityId, current: current ?? null, previous: previous ?? null })),
+                });
             }
 
             if (notify) {

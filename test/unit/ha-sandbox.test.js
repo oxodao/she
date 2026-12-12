@@ -5,11 +5,52 @@ const domain = require('domain');
 const haSandbox = require('../../src/sandbox/ha-sandbox');
 
 describe('she.ha sandbox delegation and unload hooks', () => {
+    it('validates event subscriptions even while disabled and refuses registration after unload', () => {
+        const she = {};
+        const hooks = new Set();
+        const callback = jest.fn();
+        const upstreamCancel = jest.fn();
+        const ha = { subEvent: jest.fn(() => ({ cancel: upstreamCancel })) };
+        haSandbox(she, {
+            ha,
+            onUnload: (fn) => {
+                hooks.add(fn);
+
+                return () => hooks.delete(fn);
+            },
+        });
+        expect(() => she.ha.subEvent('state_changed', callback)).toThrow(TypeError);
+        expect(() => she.ha.subEvent('automation_triggered', null)).toThrow(TypeError);
+        const handle = she.ha.subEvent('automation_triggered', callback);
+        const deliver = ha.subEvent.mock.calls[0][1];
+        deliver({ data: { entity_id: 'automation.evening' } });
+        expect(callback).toHaveBeenCalledTimes(1);
+        handle.cancel();
+        handle.cancel();
+        deliver({});
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(upstreamCancel).toHaveBeenCalledTimes(1);
+        expect(hooks.size).toBe(1);
+        she.ha.subEvent('automation_triggered', callback);
+        for (const unload of hooks) {
+            unload();
+        }
+        ha.subEvent.mock.calls[1][1]({});
+        she.ha.subEvent('automation_triggered', callback).cancel();
+        expect(ha.subEvent).toHaveBeenCalledTimes(2);
+        expect(callback).toHaveBeenCalledTimes(1);
+        expect(upstreamCancel).toHaveBeenCalledTimes(2);
+        const disabled = {};
+        haSandbox(disabled);
+        expect(() => disabled.ha.subEvent('automation_triggered', callback).cancel()).not.toThrow();
+        expect(() => disabled.ha.subEvent('*', callback)).toThrow(TypeError);
+    });
+
     it('exposes only HA operations and is inactive without a configured integration', () => {
         const she = {};
         const onUnload = jest.fn();
         haSandbox(she, { onUnload });
-        expect(Object.keys(she.ha).sort()).toEqual(['callService', 'getState', 'status', 'sub']);
+        expect(Object.keys(she.ha).sort()).toEqual(['callService', 'getState', 'status', 'sub', 'subEvent']);
         expect(she.ha.status()).toBe('disabled');
         expect(she.ha.getState('light.desk')).toBeUndefined();
         const callback = jest.fn();
@@ -67,13 +108,13 @@ describe('she.ha sandbox delegation and unload hooks', () => {
         expect(upstreamCancel).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps script hooks and cancellation handles independent', () => {
+    it.each(['sub', 'subEvent'])('keeps script hooks and cancellation handles independent (%s)', (method) => {
         const she = {};
         const hooks = [];
         const cancels = [];
         haSandbox(she, {
             ha: {
-                sub: () => {
+                [method]: () => {
                     const cancel = jest.fn();
                     cancels.push(cancel);
 
@@ -82,8 +123,9 @@ describe('she.ha sandbox delegation and unload hooks', () => {
             },
             onUnload: (fn) => hooks.push(fn), // existing modules also run with hooks that return no remover
         });
-        const a = she.ha.sub('light.desk', () => {});
-        she.ha.sub('light.desk', () => {});
+        const key = method === 'sub' ? 'light.desk' : 'automation_triggered';
+        const a = she.ha[method](key, () => {});
+        she.ha[method](key, () => {});
         a.cancel();
         expect(cancels[0]).toHaveBeenCalledTimes(1);
         expect(cancels[1]).not.toHaveBeenCalled();
@@ -94,11 +136,11 @@ describe('she.ha sandbox delegation and unload hooks', () => {
         expect(cancels[1]).toHaveBeenCalledTimes(1);
     });
 
-    it('binds callbacks to the script domain and forwards synchronous errors before HaClient can swallow them', () => {
+    it.each(['sub', 'subEvent'])('binds callbacks to the script domain and forwards synchronous errors before HaClient can swallow them (%s)', (method) => {
         const scriptDomain = domain.create();
         const errors = [];
         scriptDomain.on('error', (error) => errors.push(error));
-        const ha = { sub: jest.fn(() => ({ cancel() {} })) };
+        const ha = { [method]: jest.fn(() => ({ cancel() {} })) };
         const she = {};
         haSandbox(she, { ha, scriptDomain });
         const error = new Error('HA script callback failed');
@@ -106,8 +148,8 @@ describe('she.ha sandbox delegation and unload hooks', () => {
             expect(process.domain).toBe(scriptDomain);
             throw error;
         });
-        she.ha.sub('light.desk', callback);
-        const deliver = ha.sub.mock.calls[0][1];
+        she.ha[method](method === 'sub' ? 'light.desk' : 'automation_triggered', callback);
+        const deliver = ha[method].mock.calls[0][1];
         const priorDomain = process.domain;
         expect(() => deliver({ state: 'off' }, { state: 'on' })).not.toThrow();
         expect(callback).toHaveBeenCalledWith({ state: 'off' }, { state: 'on' });

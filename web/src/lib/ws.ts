@@ -33,6 +33,7 @@ export function getBrokerLogBuffer(): BrokerLogEntry[] {
 let _ws: WebSocket | null = null;
 const _handlers = new Set<LogHandler>();
 const _wsHandlers = new Map<string, Set<WsHandler>>();
+const _connectionHandlers = new Set<(connected: boolean) => void>();
 let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 let _historyPromise: Promise<LogEntry[]> | null = null;
@@ -52,7 +53,7 @@ export function getHistoryEntries(): Promise<LogEntry[]> {
 }
 
 function totalSubscribers() {
-    let n = _handlers.size;
+    let n = _handlers.size + _connectionHandlers.size;
     for (const s of _wsHandlers.values()) n += s.size;
     return n;
 }
@@ -113,7 +114,15 @@ function connect() {
     const ws = new WebSocket(url);
     _ws = ws;
     _runtimeSent = undefined;
-    ws.onopen = () => syncRuntimeSubscription(true);
+    ws.onopen = () => {
+        if (_ws !== ws) {
+            return;
+        }
+
+        syncRuntimeSubscription(true);
+
+        _connectionHandlers.forEach((handler) => handler(true));
+    };
 
     ws.onmessage = (ev) => {
         try {
@@ -143,6 +152,7 @@ function connect() {
         if (_ws === ws) {
             _ws = null;
             _historyPromise = null; // invalidate so reconnect re-fetches fresh history
+            _connectionHandlers.forEach((handler) => handler(false));
         }
         if (totalSubscribers() > 0) {
             _reconnectTimer = setTimeout(connect, 3000);
@@ -171,6 +181,24 @@ function disconnect() {
     if (_reconnectTimer) clearTimeout(_reconnectTimer);
     _ws?.close();
     _ws = null;
+    _connectionHandlers.forEach((handler) => handler(false));
+}
+
+/** Observe browser/daemon transport availability, immediately and after each open/close. */
+export function subscribeConnection(handler: (connected: boolean) => void) {
+    _connectionHandlers.add(handler);
+    handler(_ws?.readyState === WebSocket.OPEN);
+
+    if (totalSubscribers() === 1) {
+        connect();
+    }
+
+    return () => {
+        _connectionHandlers.delete(handler);
+        if (totalSubscribers() === 0) {
+            disconnect();
+        }
+    };
 }
 
 export function subscribeLog(handler: LogHandler) {

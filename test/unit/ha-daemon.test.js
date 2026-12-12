@@ -102,6 +102,9 @@ describe('daemon-owned Home Assistant lifecycle', () => {
             if (message.type === 'ping') {
                 send(socket, { id: message.id, type: 'pong' });
             }
+            if (message.type === 'subscribe_events') {
+                send(socket, { id: message.id, type: 'result', success: true });
+            }
         };
         server.on('connection', (socket) => {
             connections.push(socket);
@@ -334,7 +337,7 @@ describe('daemon-owned Home Assistant lifecycle', () => {
         expect(stats.topics).toBe(0);
         expect(connections).toHaveLength(0);
         const probe = (await request('GET', '/api/probe/probe')).body;
-        expect(probe).toMatchObject({ running: true, hasHa: true, haKeys: ['callService', 'getState', 'status', 'sub'], haStatus: 'disabled', unknown: true });
+        expect(probe).toMatchObject({ running: true, hasHa: true, haKeys: ['callService', 'getState', 'status', 'sub', 'subEvent'], haStatus: 'disabled', unknown: true });
         expect(probe.config).not.toHaveProperty('homeAssistant');
         await waitGeneration('first', 0);
         expect((await request('GET', '/api/first/read')).body).toBeNull();
@@ -347,8 +350,151 @@ describe('daemon-owned Home Assistant lifecycle', () => {
     it('treats an empty HA config block like an absent integration', async () => {
         await start({});
         await status('disabled');
+        expect((await request('GET', '/she/ha/status')).body).toEqual({ configured: true, status: 'stale', eventStatus: 'stale', eventError: null });
         expect(connections).toHaveLength(0);
         expect(output).not.toContain('Home Assistant:');
+    });
+
+    it('serves safe HA snapshots, streams live batches/events and replaces the cache on reconnect without replay', async () => {
+        fs.writeFileSync(
+            path.join(dataDir, 'scripts', 'automation.js'),
+            `
+            const events = [];
+            she.ha.subEvent('automation_triggered', event => events.push(event));
+            she.api.get('/events', () => events);
+            `,
+        );
+        await start();
+        await status('ready');
+        await until(async () => (await request('GET', '/she/ha/status')).body.eventStatus === 'ready');
+        const snapshot = (await request('GET', '/she/ha/state')).body;
+        expect(snapshot).toMatchObject({
+            configured: true,
+            status: 'ready',
+            eventStatus: 'ready',
+            eventError: null,
+            revision: 1,
+            entities: [{ entity_id: 'light.desk', state: 'on' }],
+        });
+        expect(Object.keys(snapshot).sort()).toEqual(['configured', 'entities', 'eventError', 'eventStatus', 'revision', 'status']);
+        const frames = [];
+        function connect() {
+            const observer = new WebSocket(`ws://127.0.0.1:${port}/she/ws`);
+            observers.push(observer);
+            observer.on('message', (data) => frames.push(JSON.parse(data.toString())));
+
+            return observer;
+        }
+        const observer = connect();
+        await once(observer, 'open');
+        await until(() => frames.some((frame) => frame.type === 'ha:snapshot'));
+        expect(frames.find((frame) => frame.type === 'ha:snapshot')).toEqual({ type: 'ha:snapshot', ...snapshot });
+        expect(frames.filter((frame) => frame.type === 'ha:event' || frame.type === 'ha:entities')).toEqual([]);
+        send(connections[0], { id: 1, type: 'event', event: { r: ['light.desk'] } });
+        await until(() => frames.some((frame) => frame.type === 'ha:entities'));
+        expect(frames.find((frame) => frame.type === 'ha:entities')).toMatchObject({
+            configured: true,
+            revision: 2,
+            ts: expect.any(Number),
+            changes: [{ entity_id: 'light.desk', current: null, previous: { state: 'on' } }],
+        });
+        const payload = {
+            event_type: 'automation_triggered',
+            data: { entity_id: 'automation.evening', name: 'Evening' },
+            origin: 'LOCAL',
+            time_fired: '2026-12-12T12:00:00.123Z',
+            context: { id: 'trigger', parent_id: null, user_id: null },
+        };
+        send(connections[0], { id: requests.find((message) => message.type === 'subscribe_events').id, type: 'event', event: payload });
+        await until(() => frames.some((frame) => frame.type === 'ha:event'));
+        await until(async () => (await request('GET', '/api/automation/events')).body.length === 1);
+        expect(frames.find((frame) => frame.type === 'ha:event')).toEqual({ type: 'ha:event', configured: true, event: payload, ts: expect.any(Number) });
+        connections[0].terminate();
+        await until(() => frames.some((frame) => frame.type === 'ha:status' && frame.status === 'stale'));
+        await until(() => frames.filter((frame) => frame.type === 'ha:snapshot').length === 2);
+        expect(frames.filter((frame) => frame.type === 'ha:snapshot').at(-1)).toMatchObject({ revision: 3, entities: [{ entity_id: 'light.desk', state: 'on' }] });
+        expect(frames.filter((frame) => frame.type === 'ha:entities')).toHaveLength(1);
+        expect(frames.filter((frame) => frame.type === 'ha:event')).toHaveLength(1);
+        observer.close();
+        await once(observer, 'close');
+        frames.length = 0;
+        await once(connect(), 'open');
+        await until(() => frames.some((frame) => frame.type === 'ha:snapshot'));
+        expect(frames.filter((frame) => frame.type === 'ha:event' || frame.type === 'ha:entities')).toEqual([]);
+        expect((await request('GET', '/api/automation/events')).body).toEqual([payload]);
+        assertPrivate([snapshot, frames, output]);
+    });
+
+    it('cleans up automation listeners on reload, manual cancellation and deletion without affecting other scripts or the UI', async () => {
+        const source = (name, generation = 0, mutate = false) => `
+            she.global.haEvents ||= {};
+            const events = she.global.haEvents[${JSON.stringify(name)}] ||= [];
+            const handle = she.ha.subEvent('automation_triggered', event => {
+                if (${mutate}) { event.data.nested.list.push('mutation'); }
+                events.push({ generation: ${generation}, event });
+            });
+            she.api.get('/generation', () => ({ generation: ${generation} }));
+            she.api.post('/cancel', () => { handle.cancel(); handle.cancel(); return true; });
+        `;
+        fs.writeFileSync(path.join(dataDir, 'scripts', 'first.js'), source('first', 0, true));
+        fs.writeFileSync(path.join(dataDir, 'scripts', 'second.js'), source('second'));
+        await start(undefined, { watch: true });
+        await waitGeneration('first', 0);
+        await waitGeneration('second', 0);
+        await until(async () => (await request('GET', '/she/ha/status')).body.eventStatus === 'ready');
+        const observer = new WebSocket(`ws://127.0.0.1:${port}/she/ws`);
+        observers.push(observer);
+        const frames = [];
+        observer.on('message', (data) => frames.push(JSON.parse(data.toString())));
+        await once(observer, 'open');
+        const emit = () =>
+            send(connections[0], {
+                id: requests.find((message) => message.type === 'subscribe_events').id,
+                type: 'event',
+                event: { event_type: 'automation_triggered', data: { nested: { list: [1] } }, origin: 'LOCAL', time_fired: '2026-12-12T12:00:00Z', context: { id: 'trigger' } },
+            });
+        emit();
+        await until(async () => (await events()).second.length === 1);
+        expect((await events()).first[0].event.data.nested.list).toEqual([1, 'mutation']);
+        expect((await events()).second[0].event.data.nested.list).toEqual([1]);
+        for (let generation = 1; generation <= 2; generation++) {
+            await request('PUT', '/she/scripts/first.js', { content: source('first', generation) });
+            await waitGeneration('first', generation);
+            emit();
+            await until(async () => (await events()).second.length === generation + 1);
+            expect((await events()).first).toHaveLength(generation + 1);
+            expect((await events()).first.at(-1).generation).toBe(generation);
+        }
+        await request('POST', '/api/first/cancel');
+        emit();
+        await until(async () => (await events()).second.length === 4);
+        expect((await events()).first).toHaveLength(3);
+        await request('DELETE', '/she/scripts/second.js');
+        await until(async () => (await request('GET', '/api/second/generation')).status === 404);
+        emit();
+        await until(() => frames.filter((frame) => frame.type === 'ha:event').length === 5);
+        expect((await events()).second).toHaveLength(4);
+        expect(frames.filter((frame) => frame.type === 'ha:event').every((frame) => frame.event.data.nested.list.length === 1)).toBe(true);
+        expect(connections).toHaveLength(1);
+        expect(requests.filter((message) => message.type === 'subscribe_events')).toHaveLength(1);
+    });
+
+    it('reports targeted event subscription rejection without leaking remote errors or disabling HA states', async () => {
+        const normal = onRequest;
+        onRequest = (socket, message) => {
+            if (message.type === 'subscribe_events') {
+                send(socket, { id: message.id, type: 'result', success: false, error: { code: TOKEN, message: REMOTE_ERROR } });
+
+                return;
+            }
+            normal(socket, message);
+        };
+        await start();
+        await status('ready');
+        const metadata = (await request('GET', '/she/ha/status')).body;
+        expect(metadata).toEqual({ configured: true, status: 'ready', eventStatus: 'error', eventError: 'subscription_rejected' });
+        expect((await request('GET', '/she/ha/state')).body.entities).toHaveLength(1);
+        assertPrivate([metadata, output]);
     });
 
     it('keeps HA state in the shared store, without leaking it to MQTT/persistence or credentials to public APIs', async () => {

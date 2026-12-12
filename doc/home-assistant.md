@@ -1,6 +1,6 @@
-# Home Assistant — state and actions
+# Home Assistant — state, actions and automation events
 
-`she.ha` reads and follows entities and calls Home Assistant services/actions. One daemon-owned WebSocket and one unfiltered `subscribe_entities` subscription serve every script, including action calls; HA's permissions determine what the token can read and control. MQTT and sheDB are not required.
+`she.ha` reads and follows entities, calls Home Assistant services/actions and follows automation triggers. One daemon-owned WebSocket, one unfiltered `subscribe_entities` subscription and one targeted `subscribe_events` subscription for `automation_triggered` serve every script and the frontend. she never subscribes to the whole event bus. HA's permissions determine what the token can read and control. MQTT and sheDB are not required.
 
 This is separate from [`she.home`](home-model.md), which uses MQTT discovery. It does not import entities into the home model, create virtual entities, offer `setState`, or persist the HA cache.
 
@@ -35,6 +35,18 @@ The default configuration file is `~/.she/config/config.json`. With `--data-dir`
 Restart the daemon after changing the connection settings or the token. Reloading a script is not enough.
 
 ## Status and synchronization
+
+The web UI's **HA** tab appears when HA configuration is present, even if it is invalid
+or the connection is offline.
+The page shows browser/daemon connectivity, HA state readiness and the targeted
+automation event subscription separately. Cached entities remain visible during
+disconnection or reconciliation, explicitly marked stale rather than live.
+
+Search by entity ID or friendly name (case-insensitive; multiple words narrow the results).
+Expand an entity to inspect its attributes, context and original HA timestamps. **Refresh**
+reloads the snapshot; normal additions, changes and deletions arrive live. Browser
+reconnection replaces the entity list authoritatively, including entities removed while
+offline.
 
 `she.ha.status()` returns the integration status, also available as `/she/status.homeAssistant`:
 
@@ -117,6 +129,38 @@ follow.cancel(); // Safe to call more than once.
 ```
 
 Callbacks run in the script's domain. Saving/reloading, stopping, or deleting a script cancels its subscriptions automatically. Manual cancellation also removes its unload hook. Other scripts keep their subscriptions and the shared HA connection. When disabled, `sub()` returns an inert cancellable handle without calling the callback, and `getState()` returns `undefined`.
+
+### `she.ha.subEvent('automation_triggered', callback)`
+
+Follows **live automation triggers**, not entity changes. Only the exact string `automation_triggered` is supported; any other event type or a non-function callback throws `TypeError`, even when HA is disabled.
+
+```js
+const triggers = she.ha.subEvent('automation_triggered', (event) => {
+    she.info(event.data.entity_id, event.data.name, event.time_fired);
+});
+// Optional; script unload also cancels it automatically.
+triggers.cancel();
+```
+
+The callback receives a fresh independent deep copy:
+
+```json
+{
+    "event_type": "automation_triggered",
+    "data": { "entity_id": "automation.evening", "name": "Evening" },
+    "origin": "LOCAL",
+    "time_fired": "2026-12-12T12:00:00.123Z",
+    "context": { "id": "trigger-context", "parent_id": null, "user_id": null }
+}
+```
+
+`data` is HA's object, including integration-specific fields; `time_fired` is HA's original timestamp, not receipt time. Top-level fields are limited to the five shown above.
+
+Each received valid event is delivered once to each active subscription; duplicate frames from HA are not deduplicated. There is no initial replay, reconnect replay, queue, persistence or delivery guarantee during a disconnect. A trigger does not confirm that an automation completed successfully. Scripts registered while disconnected start receiving future events once the subscription is restored.
+
+The handle exposes idempotent `cancel()`. Unload cancels only that script's listeners, not other scripts or the UI. Callbacks run in the script domain, like `sub()`. Cancellation during dispatch suppresses listeners not yet called; no new subscriptions or callbacks are accepted from an unloaded script. Disabled or stopped integrations return inert handles.
+
+Event subscription failures are independent of `she.ha.status()`: states/actions can remain `ready` while events are unavailable. Inspect the authenticated `/she/ha/status` endpoint for `eventStatus`/`eventError` below.
 
 ### `she.ha.callService(domain, service, { target, data })`
 

@@ -1107,6 +1107,7 @@ Optional state access and action calls to a Home Assistant instance, separate fr
 
 - `she.ha.getState(entityId)` — synchronous deep copy of the HA record, or `undefined`.
 - `she.ha.sub(entityId, (current, previous) => {})` — follow one entity; returns `{ cancel() }`. Deletion delivers `(undefined, previous)`. Unloading the script cancels automatically.
+- `she.ha.subEvent('automation_triggered', (event) => {})` — live automation triggers with independent event copies and no replay; returns `{ cancel() }`, automatically cancelled on unload. Only this event type is supported. Event-subscription failures are separately exposed by `/she/ha/status`.
 - `she.ha.status()` — `disabled`, `loading`, `ready`, or `stale`; stale cache remains readable.
 - `she.ha.callService(domain, service, { target, data })` — Promise of HA's action result, not physical device confirmation. `target` and `data` are optional objects; HA validates action-specific parameters.
 

@@ -1264,3 +1264,30 @@ curl -c cookies.txt -X POST -H "Content-Type: application/json" \
 curl -b cookies.txt http://localhost:8080/she/scripts
 ```
 
+## Home Assistant state and events
+
+Authenticated read-only endpoints: `GET /she/ha/status` returns
+`{ configured, status, eventStatus, eventError }`; `GET /she/ha/state` adds
+`{ revision, entities }`. The existing `/she/status.homeAssistant` remains unchanged;
+`homeAssistantConfigured` and `homeAssistantEvents` expose presence and event status.
+WebSocket welcome/reconciliation uses `ha:snapshot`; live updates use
+`ha:status`, `ha:entities`, and `ha:event`. No HA journal is stored by the daemon.
+`configured` reflects configuration presence at startup, independently of connection success.
+`status` is `disabled | loading | ready | stale`; `eventStatus` also supports `error`.
+`eventError` is `subscription_rejected | timeout | invalid_event`, or `null`.
+Event-subscription failure does not interrupt states/actions; it is retried on the next HA reconnect.
+
+| WebSocket type | Fields | Meaning |
+| -------------- | ------ | ------- |
+| `ha:snapshot` | REST `/she/ha/state` response fields | Authoritative entity replacement on browser welcome and HA synchronization; not a journal event. |
+| `ha:status` | `configured, status, eventStatus, eventError` | Connection/subscription metadata. |
+| `ha:entities` | `configured, revision, ts, changes` | Atomic live batch: `[{ entity_id, current, previous }]`. Missing previous/current states are `null`. |
+| `ha:event` | `configured, ts, event` | Automation trigger with the [`subEvent()` payload](home-assistant.md#shehasubeventautomation_triggered-callback). |
+
+Entity records have the [`getState()` shape](home-assistant.md#shehagetstateentityid).
+`ts` is daemon receipt time in epoch milliseconds; entity/event timestamps come from HA.
+`revision` increases for each snapshot or nonempty live batch and resets on daemon restart.
+Reset revision tracking on browser reconnect, ignore older revisions within a socket session,
+and fetch a new snapshot after a revision gap. Older REST responses must not overwrite newer
+WebSocket state. HA credentials are never included; HA-provided entity/event data is not redacted.
+

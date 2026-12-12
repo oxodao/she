@@ -42,6 +42,9 @@ describe('HaClient — real WebSocket transport, compact entity subscription', (
                 event(socket, { a: { 'light.desk': compact() } });
             }
             if (message.type === 'ping') send(socket, { type: 'pong', id: message.id });
+            if (message.type === 'subscribe_events') {
+                send(socket, { id: message.id, type: 'result', success: true });
+            }
         };
         server.on('connection', (socket, request) => {
             connections.push({ socket, path: request.url });
@@ -102,6 +105,7 @@ describe('HaClient — real WebSocket transport, compact entity subscription', (
         expect(requests).toEqual([
             { type: 'auth', access_token: TOKEN },
             { id: 1, type: 'subscribe_entities' },
+            { id: 2, type: 'subscribe_events', event_type: 'automation_triggered' },
         ]);
         expect(connections).toHaveLength(1);
         expect(connections[0].path).toBe('/api/websocket');
@@ -479,6 +483,147 @@ describe('HaClient — real WebSocket transport, compact entity subscription', (
         expect(connections[0].path).toBe('/proxy/api/websocket');
     });
 
+    describe('automation events and frontend synchronization', () => {
+        const automation = () => ({
+            event_type: 'automation_triggered',
+            data: { entity_id: 'automation.evening', name: 'Evening', nested: { list: [1] } },
+            origin: 'LOCAL',
+            time_fired: iso(LU),
+            context: { id: 'trigger', parent_id: null, user_id: null },
+        });
+        const eventRequest = () => requests.filter((request) => request.type === 'subscribe_events').at(-1);
+        const emitAutomation = (socket, payload = automation(), id = eventRequest().id) => send(socket, { type: 'event', id, event: payload });
+
+        it('targets only automation_triggered and delivers independent copies once to each active listener', async () => {
+            const socket = await ready();
+            await until(() => client.metadata().eventStatus === 'ready');
+            expect(eventRequest()).toEqual({ id: 2, type: 'subscribe_events', event_type: 'automation_triggered' });
+            expect(() => client.subEvent('state_changed', () => {})).toThrow(TypeError);
+            expect(() => client.subEvent('automation_triggered', null)).toThrow(TypeError);
+            const observer = jest.fn((message) => {
+                if (message.type === 'ha:event') {
+                    message.event.data.nested.list.push('observer');
+                }
+            });
+            client.observe(observer);
+            const mutator = client.subEvent('automation_triggered', (payload) => {
+                payload.data.nested.list.push('script');
+                throw new Error(TOKEN);
+            });
+            const callback = jest.fn();
+            const handle = client.subEvent('automation_triggered', callback);
+            expect(callback).not.toHaveBeenCalled();
+            emitAutomation(socket);
+            await until(() => callback.mock.calls.length === 1);
+            expect(callback).toHaveBeenLastCalledWith(automation());
+            expect(observer).toHaveBeenCalledTimes(1);
+            mutator.cancel();
+            mutator.cancel();
+            handle.cancel();
+            emitAutomation(socket);
+            await until(() => observer.mock.calls.length === 2);
+            expect(callback).toHaveBeenCalledTimes(1);
+            expect(log.warn).toHaveBeenCalledWith('Home Assistant: subscriber callback failed');
+            expect(JSON.stringify(log.warn.mock.calls)).not.toContain(TOKEN);
+        });
+
+        it.each(['reject', 'timeout', 'malformed'])('isolates event subscription %s from state and action readiness', async (failure) => {
+            const normal = onRequest;
+            onRequest = (socket, message) => {
+                if (message.type !== 'subscribe_events') {
+                    normal(socket, message);
+
+                    return;
+                }
+                if (failure === 'reject') {
+                    send(socket, { type: 'result', id: message.id, success: false, error: { code: TOKEN, message: TOKEN } });
+                } else if (failure === 'malformed') {
+                    send(socket, { type: 'result', id: message.id, success: true });
+                    send(socket, { type: 'event', id: message.id, event: { ...automation(), context: { id: 42 } } });
+                }
+            };
+            const socket = await ready();
+            const callback = jest.fn();
+            client.subEvent('automation_triggered', callback);
+            await until(() => client.metadata().eventStatus === 'error');
+            expect(client.metadata()).toEqual({
+                status: 'ready',
+                eventStatus: 'error',
+                eventError: { reject: 'subscription_rejected', timeout: 'timeout', malformed: 'invalid_event' }[failure],
+            });
+            // Late success/event must not revive a failed subscription.
+            send(socket, { type: 'result', id: eventRequest().id, success: true });
+            emitAutomation(socket);
+            const call = client.callService('light', 'turn_on');
+            await until(() => requests.some((request) => request.type === 'call_service'));
+            const action = requests.find((request) => request.type === 'call_service');
+            send(socket, { type: 'result', id: action.id, success: true, result: null });
+            await expect(call).resolves.toBeNull();
+            expect(callback).not.toHaveBeenCalled();
+            expect(JSON.stringify(client.metadata())).not.toContain(TOKEN);
+            event(socket, { c: { 'light.desk': { '+': { s: 'off', lc: LU } } } });
+            await until(() => client.getState('light.desk').state === 'off');
+            expect(connections).toHaveLength(1);
+        });
+
+        it('reconciles with authoritative snapshots, restores one event subscription and never journals synchronization', async () => {
+            create();
+            const messages = [];
+            client.observe((message) => messages.push(message));
+            const callback = jest.fn();
+            client.subEvent('automation_triggered', callback);
+            client.start();
+            await until(() => client.metadata().eventStatus === 'ready' && client.status() === 'ready');
+            expect(messages.filter((message) => message.type === 'ha:snapshot')).toHaveLength(1);
+            expect(messages.filter((message) => message.type === 'ha:entities')).toHaveLength(0);
+            const firstSnapshot = client.snapshot();
+            firstSnapshot.entities[0].attributes.nested.list.push('mutation');
+            expect(client.snapshot().entities[0].attributes.nested.list).toEqual([1, 2]);
+            event(connections[0].socket, { c: { 'light.desk': { '+': { s: 'off', lc: LU } } } });
+            await until(() => messages.some((message) => message.type === 'ha:entities'));
+            expect(messages.find((message) => message.type === 'ha:entities')).toMatchObject({
+                revision: 2,
+                changes: [{ entity_id: 'light.desk', current: { state: 'off' }, previous: { state: 'on' } }],
+            });
+            const oldId = eventRequest().id;
+            connections[0].socket.terminate();
+            await until(() => connections.length === 2 && client.status() === 'ready' && client.metadata().eventStatus === 'ready');
+            expect(client.snapshot()).toMatchObject({ revision: 3, entities: [{ state: 'on' }] });
+            expect(messages.filter((message) => message.type === 'ha:entities')).toHaveLength(1);
+            expect(messages.filter((message) => message.type === 'ha:snapshot')).toHaveLength(2);
+            expect(messages).toContainEqual({ type: 'ha:status', status: 'stale', eventStatus: 'stale', eventError: null });
+            expect(requests.filter((request) => request.type === 'subscribe_events')).toHaveLength(2);
+            expect(eventRequest().id).toBeGreaterThan(oldId);
+            emitAutomation(connections[1].socket, automation(), oldId);
+            emitAutomation(connections[1].socket);
+            await until(() => callback.mock.calls.length === 1);
+            expect(callback).toHaveBeenCalledTimes(1);
+            client.stop();
+            expect(client._eventTimer).toBeNull();
+            expect(client._eventSubs.size).toBe(0);
+            expect(client._observers.size).toBe(0);
+            expect(client.metadata()).toMatchObject({ status: 'stale', eventStatus: 'stale' });
+        });
+
+        it('honors cancellation and shutdown during event dispatch', async () => {
+            const socket = await ready();
+            await until(() => client.metadata().eventStatus === 'ready');
+            let other;
+            const first = client.subEvent('automation_triggered', () => other.cancel());
+            const callback = jest.fn();
+            other = client.subEvent('automation_triggered', callback);
+            emitAutomation(socket);
+            await sleep(20);
+            expect(callback).not.toHaveBeenCalled();
+            first.cancel();
+            client.subEvent('automation_triggered', () => client.stop());
+            client.subEvent('automation_triggered', callback);
+            emitAutomation(socket);
+            await until(() => client._stopped);
+            expect(callback).not.toHaveBeenCalled();
+        });
+    });
+
     describe('callService', () => {
         const calls = () => requests.filter((request) => request.type === 'call_service');
         const result = (socket, id, value) => send(socket, { type: 'result', id, success: true, result: value });
@@ -493,7 +638,7 @@ describe('HaClient — real WebSocket transport, compact entity subscription', (
             const second = client.callService('climate', 'set_temperature', { data: { temperature: 21 } });
             await until(() => calls().length === 2);
             expect(calls()[0]).toEqual({
-                id: 2,
+                id: 3,
                 type: 'call_service',
                 domain: 'light',
                 service: 'turn_off',
