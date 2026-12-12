@@ -14,7 +14,8 @@ try {
 
 (ts ? describe : describe.skip)('Home Assistant browser state — actual frontend TypeScript', () => {
     let watchHaState, initialHaState, filterHaEntities, haFriendlyName;
-    let source, emit, connection, view, browser, pending;
+    let appendHaJournal, filterHaJournal, haAttributeChanges, haReceivedTime;
+    let source, emit, connection, view, browser, pending, journal, live;
     const entity = (id = 'light.desk', state = 'on', name = 'Desk') => ({
         entity_id: id,
         state,
@@ -36,6 +37,18 @@ try {
         await Promise.resolve();
         await Promise.resolve();
     };
+    const automation = (id = 'automation.evening', name = 'Evening') => ({
+        type: 'ha:event',
+        configured: true,
+        ts: Date.parse('2026-12-12T12:00:01.123Z'),
+        event: {
+            event_type: 'automation_triggered',
+            data: { entity_id: id, name },
+            origin: 'LOCAL',
+            time_fired: '2026-12-12T12:00:00Z',
+            context: { id: 'trigger', parent_id: null, user_id: null },
+        },
+    });
 
     beforeAll(() => {
         const code = ts.transpileModule(fs.readFileSync(path.join(WEB, 'src/lib/ha-state.ts'), 'utf8'), {
@@ -44,10 +57,18 @@ try {
         const exports = {};
         vm.runInNewContext(code, { exports });
         ({ watchHaState, initialHaState, filterHaEntities, haFriendlyName } = exports);
+        const journalCode = ts.transpileModule(fs.readFileSync(path.join(WEB, 'src/lib/ha-journal.ts'), 'utf8'), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        const journalExports = {};
+        vm.runInNewContext(journalCode, { exports: journalExports });
+        ({ appendHaJournal, filterHaJournal, haAttributeChanges, haReceivedTime } = journalExports);
     });
 
     beforeEach(() => {
         pending = [];
+        journal = [];
+        live = [];
         view = initialHaState();
         source = {
             load: jest.fn(() => new Promise((resolve, reject) => pending.push({ resolve, reject }))),
@@ -63,9 +84,16 @@ try {
                 return jest.fn();
             }),
         };
-        browser = watchHaState(source, (next) => {
-            view = next;
-        });
+        browser = watchHaState(
+            source,
+            (next) => {
+                view = next;
+            },
+            (message) => {
+                live.push(message);
+                journal = appendHaJournal(journal, message);
+            },
+        );
     });
 
     afterEach(() => browser.destroy());
@@ -208,6 +236,149 @@ try {
         expect(filterHaEntities(entities, '   ')).toEqual(entities);
         expect(filterHaEntities(entities, 'missing')).toEqual([]);
         expect(haFriendlyName(entities[2])).toBe('');
+    });
+
+    it('never journals REST, welcome or reconnect hydration, including authoritative deletions', async () => {
+        pending[0].resolve(snapshot(1));
+        await settle();
+        emit({ type: 'ha:snapshot', ...snapshot(2, [entity('sensor.new')]) });
+        emit({ type: 'ha:status', ...metadata({ status: 'stale' }) });
+        connection(false);
+        connection(true);
+        emit({ type: 'ha:snapshot', ...snapshot(1, []) });
+        expect(journal).toEqual([]);
+        expect(live).toEqual([]);
+    });
+
+    it('journals each real entity change and native automation payload with correct receipt and HA times', () => {
+        emit({ type: 'ha:snapshot', ...snapshot(1) });
+        const changed = batch(2, entity('light.desk', 'off'));
+        changed.changes[0].previous = entity();
+        emit(changed);
+        emit(automation());
+        expect(journal.map((row) => row.type)).toEqual(['automation_triggered', 'entity_changed']);
+        expect(journal[0]).toMatchObject({
+            entityId: 'automation.evening',
+            name: 'Evening',
+            ts: Date.parse('2026-12-12T12:00:01.123Z'),
+            event: { time_fired: '2026-12-12T12:00:00Z' },
+        });
+        expect(journal[1]).toMatchObject({ entityId: 'light.desk', name: 'Desk', previous: { state: 'on' }, current: { state: 'off' } });
+        const removed = batch(3, null);
+        removed.changes[0].previous = entity('light.desk', 'off');
+        emit(removed);
+        expect(journal[0]).toMatchObject({ current: null, previous: { state: 'off' }, name: 'Desk' });
+        emit(batch(4, entity('sensor.added', '12', 'New sensor')));
+        expect(journal[0]).toMatchObject({ current: { state: '12' }, previous: null, name: 'New sensor' });
+    });
+
+    it('rejects duplicate/out-of-order live batches while retaining events during REST hydration and refresh', async () => {
+        emit(batch(2, entity('light.desk', 'off')));
+        emit(batch(2, entity()));
+        emit(batch(1, entity()));
+        expect(journal).toHaveLength(1);
+        pending[0].resolve(snapshot(4));
+        await settle();
+        // REST is ahead of the ordered stream: these are still genuine events, not synthetic state diffs.
+        emit(batch(3, entity('light.desk', 'newer')));
+        emit(batch(4, null));
+        expect(journal).toHaveLength(3);
+        expect(view.entities[0].state).toBe('on'); // the newer REST snapshot stays authoritative
+        void browser.refresh();
+        emit(batch(5, entity('light.desk', 'final')));
+        emit(batch(5, entity()));
+        pending[1].resolve(snapshot(4));
+        await settle();
+        expect(journal).toHaveLength(4);
+        expect(view.entities[0].state).toBe('final');
+        emit({ type: 'ha:snapshot', ...snapshot(6) });
+        emit(batch(5, null));
+        expect(journal).toHaveLength(4);
+    });
+
+    it('preserves the journal across reconnect but resets revision tracking, and stops collecting on teardown', () => {
+        emit({ type: 'ha:snapshot', ...snapshot(50) });
+        emit(batch(51, entity('light.desk', 'off')));
+        connection(false);
+        emit(automation()); // frames outside a connected session are ignored
+        expect(journal).toHaveLength(1);
+        connection(true);
+        emit({ type: 'ha:snapshot', ...snapshot(1) });
+        emit(batch(2, entity()));
+        emit(automation());
+        expect(journal).toHaveLength(3);
+        browser.destroy();
+        emit(automation());
+        emit(batch(3, null));
+        expect(journal).toHaveLength(3);
+        expect(source.messages).toHaveBeenCalledTimes(1);
+        expect(source.messages.mock.results[0].value).toHaveBeenCalledTimes(1);
+    });
+
+    it('caps raw history at 1000, filtered results at 200, and rebuilds ID/name/type filters from raw history', () => {
+        let feed = [];
+        for (let i = 0; i < 1250; i++) {
+            const message = i % 2 === 0 ? automation('automation.evening', 'Evening lights') : batch(i, entity('light.desk', String(i)));
+            feed = appendHaJournal(feed, message);
+        }
+        expect(feed).toHaveLength(1000);
+        expect(feed[0].id).toBe(1250);
+        expect(feed.at(-1).id).toBe(251);
+        const all = filterHaJournal(feed, '', '');
+        expect(all).toHaveLength(200);
+        expect(all.map((row) => row.id)).toEqual(feed.slice(0, 200).map((row) => row.id));
+        expect(filterHaJournal(feed, 'EVENING automation', 'automation_triggered')).toHaveLength(200);
+        expect(filterHaJournal(feed, 'Desk', 'entity_changed')).toHaveLength(200);
+        expect(filterHaJournal(feed, 'Desk', 'automation_triggered')).toEqual([]);
+        expect(filterHaJournal(feed, 'missing', '')).toEqual([]);
+        expect(filterHaJournal(feed, '', 'automation_triggered').every((row) => row.type === 'automation_triggered')).toBe(true);
+        expect(filterHaJournal([], '', '')).toEqual([]);
+    });
+
+    it('caps a single large entity batch and assigns stable unique newest-first row IDs', () => {
+        const message = batch(1, entity());
+        message.changes = Array.from({ length: 1200 }, (_unused, i) => ({ entity_id: `sensor.${i}`, current: entity(`sensor.${i}`), previous: null }));
+        const feed = appendHaJournal([], message);
+        expect(feed).toHaveLength(1000);
+        expect(new Set(feed.map((row) => row.id)).size).toBe(1000);
+        expect(feed[0].entityId).toBe('sensor.1199');
+        expect(feed.at(-1).entityId).toBe('sensor.200');
+    });
+
+    it('shows added, removed and nested attribute changes without confusing key order or null with absence', () => {
+        const previous = { ...entity(), attributes: { gone: true, stable: { a: 1, b: [2, 3] }, changed: { value: 1 }, nil: null } };
+        const current = { ...entity(), attributes: { added: null, stable: { b: [2, 3], a: 1 }, changed: { value: 2 } } };
+        expect(haAttributeChanges(previous, current)).toEqual([
+            { name: 'added', kind: 'added', before: undefined, after: null },
+            { name: 'changed', kind: 'changed', before: { value: 1 }, after: { value: 2 } },
+            { name: 'gone', kind: 'removed', before: true, after: undefined },
+            { name: 'nil', kind: 'removed', before: null, after: undefined },
+        ]);
+        expect(haAttributeChanges(entity(), entity())).toEqual([]);
+        expect(haAttributeChanges(null, entity())[0].kind).toBe('added');
+        expect(haAttributeChanges(entity(), null)[0].kind).toBe('removed');
+    });
+
+    it('formats complete local receipt times, not just fractional seconds', () => {
+        const ts = Date.parse('2026-12-12T12:34:56.123Z');
+        expect(haReceivedTime(ts)).toBe(
+            new Date(ts).toLocaleTimeString(undefined, {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+                fractionalSecondDigits: 3,
+            }),
+        );
+        expect(haReceivedTime(ts).length).toBeGreaterThan(3);
+    });
+
+    it('does not display inherited object properties as previous values of added attributes', () => {
+        const current = { ...entity(), attributes: JSON.parse('{"__proto__":{"value":1},"constructor":"attribute"}') };
+        expect(haAttributeChanges({ ...entity(), attributes: {} }, current)).toEqual([
+            { name: '__proto__', kind: 'added', before: undefined, after: { value: 1 } },
+            { name: 'constructor', kind: 'added', before: undefined, after: 'attribute' },
+        ]);
     });
 });
 

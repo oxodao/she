@@ -314,10 +314,20 @@ export interface HaEntityBatch {
     ts: number;
     changes: { entity_id: string; current: HaState | null; previous: HaState | null }[];
 }
+export interface HaAutomationEvent {
+    event_type: 'automation_triggered';
+    data: { entity_id: string; name: string; [key: string]: unknown };
+    origin: string;
+    time_fired: string;
+    context: HaContext;
+}
+export type HaLiveMessage =
+    | ({ type: 'ha:entities' } & HaEntityBatch)
+    | { type: 'ha:event'; configured: boolean; ts: number; event: HaAutomationEvent };
 export type HaMessage =
     | ({ type: 'ha:snapshot' } & HaSnapshot)
     | ({ type: 'ha:status' } & HaMetadata)
-    | ({ type: 'ha:entities' } & HaEntityBatch);
+    | HaLiveMessage;
 
 export function getHaStatus(): Promise<HaMetadata> {
     return request('GET', '/she/ha/status');

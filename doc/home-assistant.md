@@ -48,6 +48,22 @@ reloads the snapshot; normal additions, changes and deletions arrive live. Brows
 reconnection replaces the entity list authoritatively, including entities removed while
 offline.
 
+The **Live journal** below the entities shows real entity additions, updates and removals,
+plus automation triggers. Expand an entry for old/new records, attribute changes or the
+automation payload and HA trigger time. Row times are daemon receipt times, displayed
+in your browser's local time; newest entries are first.
+
+Filter the journal independently by entity/automation ID or name and by event type.
+It keeps the latest **1,000 entries**, showing at most **200 matching entries**. Drag
+the divider to resize it (or focus the divider and use arrow keys, Home or End),
+collapse it, or use **Clear** to empty it. Collapsing does not pause collection.
+
+Collection starts on your first visit to HA and continues while navigating other tabs,
+like MQTT. It stays only in that browser page's memory: a reload or logout clears it.
+Reconnection preserves the entries already seen but cannot recover missed events.
+Initial snapshots, manual refreshes and reconnection reconciliation never create
+journal entries; the daemon stores no HA journal.
+
 `she.ha.status()` returns the integration status, also available as `/she/status.homeAssistant`:
 
 | Status     | Meaning                                                                                                                                                       |
@@ -160,7 +176,7 @@ Each received valid event is delivered once to each active subscription; duplica
 
 The handle exposes idempotent `cancel()`. Unload cancels only that script's listeners, not other scripts or the UI. Callbacks run in the script domain, like `sub()`. Cancellation during dispatch suppresses listeners not yet called; no new subscriptions or callbacks are accepted from an unloaded script. Disabled or stopped integrations return inert handles.
 
-Event subscription failures are independent of `she.ha.status()`: states/actions can remain `ready` while events are unavailable. Inspect the authenticated `/she/ha/status` endpoint for `eventStatus`/`eventError` below.
+Event subscription failures are independent of `she.ha.status()`: states/actions can remain `ready` while events are unavailable. See the [HTTP API](http-api.md#home-assistant-state-and-events) for the separate event subscription status.
 
 ### `she.ha.callService(domain, service, { target, data })`
 

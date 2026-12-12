@@ -1,4 +1,4 @@
-import type { HaMessage, HaMetadata, HaSnapshot, HaState } from './api.js';
+import type { HaLiveMessage, HaMessage, HaMetadata, HaSnapshot, HaState } from './api.js';
 
 export interface HaBrowserState {
     metadata: HaMetadata | null;
@@ -21,10 +21,14 @@ export function watchHaState(
         connection: (handler: (connected: boolean) => void) => () => void;
     },
     changed: (state: HaBrowserState) => void,
+    live?: (message: HaLiveMessage) => void,
 ) {
     let state = initialHaState();
     let entities = new Map<string, HaState>();
     let revision: number | null = null;
+    // REST may be ahead of the ordered WS stream. Do not lose real journal events
+    // merely because their entity state is already included in a REST response.
+    let streamRevision: number | null = null;
     let epoch = 0;
     let request = 0;
     let stopped = false;
@@ -101,16 +105,23 @@ export function watchHaState(
             return;
         }
 
+        if (message.type === 'ha:event') {
+            live?.(message);
+
+            return;
+        }
+
         if (message.type === 'ha:status') {
             liveMetadata = message;
             state = { ...state, metadata: message };
         } else if (message.type === 'ha:snapshot') {
-            if (revision !== null && message.revision < revision) {
+            if (message.revision < Math.max(revision ?? 0, streamRevision ?? 0)) {
                 return;
             }
 
             request++; // A welcome/reconciliation snapshot supersedes in-flight REST, including its metadata.
             revision = message.revision;
+            streamRevision = Math.max(streamRevision ?? 0, message.revision);
 
             clearPending();
 
@@ -118,6 +129,13 @@ export function watchHaState(
             liveMetadata = message;
             state = { ...state, metadata: message, synchronized: true, loading: false, error: '' };
         } else {
+            if (streamRevision !== null && message.revision <= streamRevision) {
+                return;
+            }
+
+            streamRevision = message.revision;
+            live?.(message);
+
             if (revision !== null && message.revision <= revision) {
                 return;
             }
@@ -165,6 +183,7 @@ export function watchHaState(
         epoch++;
         request++;
         revision = null;
+        streamRevision = null;
         liveMetadata = null;
 
         clearPending();
